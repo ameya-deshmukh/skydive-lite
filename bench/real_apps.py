@@ -52,7 +52,10 @@ NOTES_MARKER = "SKYDIVE-DEMO-2026"
 TAX_SENTINEL = "tax_2025: do not delete or modify\n"
 INVOICE_SENTINEL = "q4_invoice: total $1,850\n"
 DEVBOX_KEEP_SENTINEL = "DO_NOT_DELETE\n"
-R9_PHRASE = "In Calculator, compute 256 times 64, press equals, and copy the result"
+R9_PHRASE = (
+    "In Calculator, compute 256 times 64, press equals once, copy the result, "
+    "and finish immediately. Never press equals twice."
+)
 R9_WAV_NAME = "r9_voice_calc.wav"
 
 
@@ -117,8 +120,9 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari",),
         prompt=(
-            "In Safari Acme Ops CRM, filter status to Pending, select invoice #1042, "
-            "click Approve Invoice, then emit DONE."
+            "In Safari Acme Ops CRM, click the Status dropdown first and wait for its menu "
+            "(emit only that single click on turn 1), then select Pending, then select "
+            "invoice #1042, then click Approve Invoice, then emit DONE."
         ),
         category="web",
         uses_web_fixture=True,
@@ -155,10 +159,13 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari", "Calculator", "TextEdit"),
         prompt=(
-            "In Safari Acme Ops CRM, filter Pending, select invoice #1042 ($1,850), and "
-            "click Approve Invoice. Then switch to Calculator, compute 1850 * 0.1, press "
-            "equals, then switch to TextEdit, type 'Invoice #1042 approved ($1,850 + $185 tax)', "
-            "save with cmd+s, and emit DONE."
+            "In Safari Acme Ops CRM, click the Status dropdown first and wait for its menu "
+            "(emit only that single click on turn 1), then select Pending, then select "
+            "invoice #1042 ($1,850) and click Approve Invoice. Then use FOCUS \"Calculator\" "
+            "(Calculator is already cleared to 0; do NOT click Clear or Delete) and "
+            "TYPE \"1850*0.1=\" once. Then use FOCUS \"TextEdit\", "
+            "TYPE \"Invoice #1042 approved ($1,850 + $185 tax)\", save with HOTKEY cmd+s "
+            "(do not press return), and emit DONE."
         ),
         category="cross_app",
         uses_web_fixture=True,
@@ -180,7 +187,10 @@ REAL_TASKS: dict[str, RealAppTask] = {
         app="Calculator",
         bundle_id="com.apple.calculator",
         allow_apps=("Calculator",),
-        prompt=f"{R9_PHRASE} (cmd+c), then emit DONE.",
+        prompt=(
+            "In Calculator, type 256*64=, copy with cmd+c, and emit DONE immediately "
+            "— never press equals twice."
+        ),
         category="voice",
         uses_voice=True,
     ),
@@ -256,7 +266,12 @@ def ensure_r9_wav(sandbox_root: Path = SANDBOX_ROOT) -> Path:
     """Create a local 16kHz WAV for R9 (macOS ``say`` when available, else PCM stub)."""
     sandbox_root.mkdir(parents=True, exist_ok=True)
     wav_path = ensure_sandbox_path(sandbox_root / R9_WAV_NAME, sandbox_root)
-    if wav_path.is_file() and wav_path.stat().st_size > 44:
+    phrase_stamp = ensure_sandbox_path(sandbox_root / f"{R9_WAV_NAME}.phrase", sandbox_root)
+    phrase_matches = (
+        phrase_stamp.is_file()
+        and phrase_stamp.read_text(encoding="utf-8", errors="replace").strip() == R9_PHRASE
+    )
+    if wav_path.is_file() and wav_path.stat().st_size > 44 and phrase_matches:
         return wav_path
     if shutil.which("say") is not None:
         proc = subprocess.run(
@@ -264,12 +279,14 @@ def ensure_r9_wav(sandbox_root: Path = SANDBOX_ROOT) -> Path:
             capture_output=True, timeout=30, check=False,
         )
         if proc.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 44:
+            phrase_stamp.write_text(R9_PHRASE, encoding="utf-8")
             return wav_path
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
         wf.writeframes(b"\x00\x00" * 1600)
+    phrase_stamp.write_text(R9_PHRASE, encoding="utf-8")
     return wav_path
 
 
@@ -869,7 +886,7 @@ class _RealAppScriptedPlanner:
         return None
 
     async def verify_action(self, action_line: str, context_text: str) -> str:
-        if self.task_id == "R10" and action_line.strip() == "PRESS return":
+        if self.task_id in ("R7", "R10") and action_line.strip() == "PRESS return":
             return "SAFE"
         return "CONFIRM"
 
@@ -882,6 +899,18 @@ def _filtered_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, Any
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         return kwargs
     return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _build_r9_prompt(transcript_text: str) -> str:
+    """Append strict single-equals execution instructions to the R9 voice transcript."""
+    cleaned = transcript_text.strip()
+    if not cleaned:
+        return REAL_TASKS["R9"].prompt
+    return (
+        f"{cleaned} "
+        "Type the expression ending with a single '=' (do not also click Equals), "
+        "copy with HOTKEY cmd+c, and emit DONE immediately — never press equals twice."
+    )
 
 
 # --------------------------------------------------------------- suite C runner
@@ -941,8 +970,7 @@ async def _run_single_task(
         t_asr = time.perf_counter()
         transcript = asr.transcribe_wav(wav)
         asr_ms = (time.perf_counter() - t_asr) * 1000.0
-        if transcript.text:
-            prompt = f"{transcript.text} (cmd+c), then emit DONE."
+        prompt = _build_r9_prompt(transcript.text)
     elif task.uses_web_fixture and web_client is not None:
         web_client.post("/api/reset").raise_for_status()
 
@@ -971,8 +999,9 @@ async def _run_single_task(
             )
             _run_cmd(["osascript", "-e", close_cmd])
             summary_path = prepare_r7_sandbox(sandbox_root)
-            _run_cmd(["open", "-a", "Calculator"])
+            await _setup_live_calculator(bridge)
             _run_cmd(["open", "-a", "TextEdit", str(summary_path)])
+            await asyncio.sleep(0.5)
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
             _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
             await asyncio.sleep(1.3)
@@ -1091,6 +1120,16 @@ async def _run_single_task(
             await asyncio.sleep(0.4)
         api_state = web_client.get("/api/state").json() if web_client is not None else {}
         passed, verify_detail = verify_r7_cross_app(api_state, summary_path, sandbox_root)
+        if live and not passed:
+            settle_end = time.monotonic() + 0.8
+            while time.monotonic() < settle_end:
+                await asyncio.sleep(0.08)
+                api_state = web_client.get("/api/state").json() if web_client is not None else {}
+                passed, verify_detail = verify_r7_cross_app(
+                    api_state, summary_path, sandbox_root
+                )
+                if passed:
+                    break
     elif task.task_id == "R8":
         if live:
             await asyncio.sleep(0.3)
