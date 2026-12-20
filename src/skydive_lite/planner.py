@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SPIKE_REPORT_PATH = REPO_ROOT / "spike_report.json"
 WIRE_MODES = ("grammar", "json_schema", "unguided")
 VISION_MODES = ("single_stage", "two_stage_glm_vlm", "adaptive_ax_vlm")
+ROUTE_POLICIES = ("adaptive", "cost_first")
 _NON_INTERACTIVE_AX_ROLES = frozenset({"AXStaticText", "AXHeading", "AXImage"})
 _VISUAL_TASK_RE = re.compile(
     r"(?i)\b(canvas|triangle|circle|square|rectangle|shape|icon|image|color|"
@@ -233,6 +234,7 @@ class PreparedTurn:
     wire_mode: str
     vision_summary: str = ""
     vision_metrics: dict[str, Any] | None = None
+    ax_stats: dict[str, Any] | None = None
 
 
 class PlannerStream:
@@ -401,6 +403,9 @@ class Planner:
         vision_mode: str | None = None,
         model: str | None = None,
         timeout: float = 20.0,
+        prune_ax: bool = True,
+        max_ax_elements: int = 25,
+        route_policy: str | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("FIREWORKS_API_KEY")
         self.chat_url = chat_url
@@ -426,7 +431,19 @@ class Planner:
             raise ValueError(f"unsupported wire_mode: {self.wire_mode!r}")
         if self.vision_mode not in VISION_MODES:
             raise ValueError(f"unsupported vision_mode: {self.vision_mode!r}")
-        self.model = self.resolve_model(model) if model else self.primary_model
+        self.prune_ax = bool(prune_ax)
+        self.max_ax_elements = int(max_ax_elements)
+        policy = route_policy
+        base_model = model
+        if model in ("adaptive", "cost-first", "cost_first"):
+            policy = policy or ("cost_first" if model != "adaptive" else "adaptive")
+            base_model = "ultrafast"
+        if policy == "cost-first":
+            policy = "cost_first"
+        if policy is not None and policy not in ROUTE_POLICIES:
+            raise ValueError(f"unsupported route_policy: {policy!r}")
+        self.route_policy: str | None = policy
+        self.model = self.resolve_model(base_model) if base_model else self.primary_model
 
     def resolve_model(self, name: str) -> str:
         aliases = {
@@ -532,13 +549,16 @@ class Planner:
         frame: dict[str, Any] | None,
         ax: list[dict[str, Any]],
         history: list[str] | tuple[str, ...],
+        *,
+        vision_mode: str | None = None,
     ) -> bool:
         """Return True iff the glm-5p3-flash vision stage should run for this turn."""
         if not (frame or {}).get("jpeg_b64"):
             return False
-        if self.vision_mode == "two_stage_glm_vlm":
+        mode = vision_mode or self.vision_mode
+        if mode == "two_stage_glm_vlm":
             return True
-        if self.vision_mode != "adaptive_ax_vlm":
+        if mode != "adaptive_ax_vlm":
             return False
         interactive = [el for el in ax if el.get("role") not in _NON_INTERACTIVE_AX_ROLES]
         if not interactive or _VISUAL_TASK_RE.search(task or ""):
@@ -566,24 +586,51 @@ class Planner:
         frame: dict[str, Any] | None = None,
         ax: list[dict[str, Any]] | None = None,
         history: list[str] | tuple[str, ...] = (),
+        model: str | None = None,
+        vision_mode: str | None = None,
     ) -> PreparedTurn:
-        """Build messages, running the glm-5p3-flash vision stage when needed."""
+        """Build messages, pruning dense AX trees and running glm-5p3-flash when needed."""
         if ax is None and frame is not None:
             ax = frame.get("ax", [])
-        ax_list = list(ax or [])
-        if self._needs_vision_summary(task, frame, ax_list, history):
+        raw_ax = list(ax or [])
+        ax_list = raw_ax
+        ax_stats: dict[str, Any] = {
+            "ax_raw_count": len(raw_ax),
+            "ax_pruned_count": len(raw_ax),
+            "ax_reduction_pct": 0.0,
+            "router_ms": 0.0,
+        }
+        if self.prune_ax and self.max_ax_elements > 0 and len(raw_ax) > self.max_ax_elements:
+            from .router import prune_ax_tree
+
+            ax_list, stats = prune_ax_tree(
+                raw_ax, task, max_elements=self.max_ax_elements, history=history
+            )
+            ax_stats = {
+                "ax_raw_count": int(stats.get("raw_count", len(raw_ax))),
+                "ax_pruned_count": int(stats.get("pruned_count", len(ax_list))),
+                "ax_reduction_pct": float(stats.get("reduction_pct", 0.0)),
+                "router_ms": float(stats.get("router_ms", 0.0)),
+            }
+        target_model = self.resolve_model(model) if model else self.model
+        effective_vision = vision_mode or self.vision_mode
+        if self._needs_vision_summary(
+            task, frame, raw_ax, history, vision_mode=effective_vision
+        ):
             summary, vmetrics = await self._vision_summary(task, frame or {}, ax_list)
             messages = build_messages(
                 task, history=history, frame=frame, ax=ax_list, wire_mode=self.wire_mode,
                 vision_summary=summary, include_image=False,
             )
-            return PreparedTurn(messages, self.model, self.wire_mode, summary,
-                                vmetrics.to_dict())
+            return PreparedTurn(
+                messages, target_model, self.wire_mode, summary,
+                vmetrics.to_dict(), ax_stats=ax_stats,
+            )
         messages = build_messages(
             task, history=history, frame=frame, ax=ax_list, wire_mode=self.wire_mode,
-            include_image=(self.vision_mode == "single_stage"),
+            include_image=(effective_vision == "single_stage"),
         )
-        return PreparedTurn(messages, self.model, self.wire_mode)
+        return PreparedTurn(messages, target_model, self.wire_mode, ax_stats=ax_stats)
 
     async def _vision_summary(
         self, task: str, frame: dict[str, Any], ax: list[dict[str, Any]]

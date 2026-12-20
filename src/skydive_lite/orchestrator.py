@@ -317,17 +317,51 @@ class Orchestrator:
                     result.error = f"snapshot_error: {err}"
                     return result
                 ctx = SafetyContext.from_frame(frame, dry_run=self.dry_run)
-                try:
-                    prepared = await self.planner.prepare(
-                        task, frame=frame, ax=frame.get("ax", []), history=history
+                raw_ax = list(frame.get("ax", []) or [])
+                route_policy = getattr(self.planner, "route_policy", None)
+                route_decision: Any = None
+                prepare_kw: dict[str, Any] = {
+                    "frame": frame, "ax": raw_ax, "history": history,
+                }
+                if route_policy:
+                    from .router import decide_route
+
+                    route_decision = decide_route(
+                        task, frame, raw_ax, history=history, policy=str(route_policy),
                     )
+                    prepare_kw["model"] = route_decision.model_alias
+                    prepare_kw["vision_mode"] = route_decision.vision_mode
+                try:
+                    prepared = await self.planner.prepare(task, **prepare_kw)
                 except Exception as exc:  # noqa: BLE001
                     msg = str(exc)
                     err = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
                     result.status, result.error = "error", f"planner_prepare_error: {err}"
                     return result
+                ax_stats = getattr(prepared, "ax_stats", None) or {}
+                ax_raw_count = int(ax_stats.get("ax_raw_count", len(raw_ax)))
+                ax_pruned_count = int(ax_stats.get("ax_pruned_count", len(raw_ax)))
+                ax_reduction_pct = float(ax_stats.get("ax_reduction_pct", 0.0))
+                router_ms = round(
+                    float(ax_stats.get("router_ms", 0.0))
+                    + (float(route_decision.router_ms) if route_decision is not None else 0.0),
+                    3,
+                )
+                route_reason = route_decision.reason if route_decision is not None else None
+                route_meta: dict[str, Any] = {
+                    "ax_raw_count": ax_raw_count,
+                    "ax_pruned_count": ax_pruned_count,
+                    "ax_reduction_pct": ax_reduction_pct,
+                    "router_ms": router_ms,
+                }
+                if route_reason is not None:
+                    route_meta["route_reason"] = route_reason
+                    route_meta["route_entropy"] = route_decision.entropy_score
                 stream: PlannerStream | Any = None
-                k = choose_k(task, frame, frame.get("ax", []), override=self.fanout)
+                if route_decision is not None and self.fanout == "auto":
+                    k = int(route_decision.fanout)
+                else:
+                    k = choose_k(task, frame, raw_ax, override=self.fanout)
                 fanout_info: dict[str, Any] | None = None
                 fk, fm = 1, None
                 watch_task: asyncio.Task[dict[str, Any]] | None = None
@@ -427,7 +461,7 @@ class Orchestrator:
                         rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
                                            fanout_k=fk, fanout_mode=fm)
                         rec.update({"tier": decision.tier, "safety_verdict": decision.verdict,
-                                    "safety_reason": decision.reason})
+                                    "safety_reason": decision.reason, **route_meta})
                         vision_used = bool(prepared.vision_summary or prepared.vision_metrics)
                         if not decision.allowed:
                             rec.update({"t5_action_ms": 0.0, "executed": False})
@@ -441,6 +475,7 @@ class Orchestrator:
                                 "action": action.to_line(), "op": action.op,
                                 "fanout_k": fk, "vision_used": vision_used,
                                 "gen_id": epoch_gen_id, "dry_run": self.dry_run,
+                                **route_meta,
                             })
                             await self._hud_banner(
                                 f"TIER-{decision.tier} {decision.verdict.upper()} · "
@@ -466,7 +501,7 @@ class Orchestrator:
                                 "t5_action_ms": 0.0, "cost_usd": cost,
                                 "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
                                 "tier": decision.tier, "gen_id": epoch_gen_id,
-                                "dry_run": self.dry_run,
+                                "dry_run": self.dry_run, **route_meta,
                             })
                             break
                         rec, ack = await self._dispatch(
@@ -474,7 +509,8 @@ class Orchestrator:
                             gen_id=epoch_gen_id, fanout_k=fk, fanout_mode=fm,
                         )
                         rec.update({"tier": decision.tier, "safety_verdict": decision.verdict,
-                                    "safety_reason": decision.reason, "executed": True})
+                                    "safety_reason": decision.reason, "executed": True,
+                                    **route_meta})
                         epoch_records.append(rec)
                         epoch_actions += 1
                         result.actions_executed.append(action)
@@ -490,7 +526,7 @@ class Orchestrator:
                             "t5_action_ms": rec["t5_action_ms"], "cost_usd": cost,
                             "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
                             "tier": decision.tier, "gen_id": epoch_gen_id,
-                            "dry_run": self.dry_run,
+                            "dry_run": self.dry_run, **route_meta,
                         })
                         history.append(
                             f"{action.to_line()} -> "
@@ -517,7 +553,7 @@ class Orchestrator:
                         stream = stream or fan_task.result()
                     if stream is not None:
                         await stream.aclose()
-                        extra = {"fanout_k": fk}
+                        extra = {"fanout_k": fk, **route_meta}
                         if fm is not None:
                             extra["fanout_mode"] = fm
                         if fanout_info is not None and hasattr(stream, "refresh_cost_estimate"):
@@ -527,7 +563,8 @@ class Orchestrator:
                         self._attach_metrics(epoch_records, stream, prepared, extra)
                     elif error:
                         self._flush([{"tier": 0, "fanout_k": k, "gen_id": self.gen_id,
-                                      "grammar_mode": self.planner.wire_mode, "error": error}])
+                                      "grammar_mode": self.planner.wire_mode, "error": error,
+                                      **route_meta}])
                     self._flush(epoch_records)
 
                 if outcome == "halted":
