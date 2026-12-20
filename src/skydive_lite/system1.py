@@ -57,6 +57,10 @@ _VISUAL_TASK_RE = re.compile(
     r"(?i)\b(canvas|triangle|circle|square|rectangle|shape|icon at|pixel|coordinates?|"
     r"green|blue|red|yellow|orange|purple|color|colour|screenshot|image|draw|chart)\b"
 )
+_TYPING_TASK_RE = re.compile(
+    r"(?i)\b(type|enter|write|fill|compose|paste|copy|compute|calculate|multiply|"
+    r"divide|subtract|rename|scroll|hotkey|cmd\+|ctrl\+|shift\+|alt\+)\b"
+)
 _COMPLEX_TASK_RE = re.compile(
     r"(?i)(\b(?:type|enter|write|fill|compose|paste|copy|compute|calculate|multiply|"
     r"divide|subtract|create|rename|filter|search for|scroll|hotkey|cmd\+|ctrl\+|"
@@ -187,17 +191,20 @@ def _ax_label(el: dict[str, Any]) -> str:
 
 
 def _interactive_elements(ax: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+    labeled: list[dict[str, Any]] = []
+    unlabeled: list[dict[str, Any]] = []
     for el in ax:
         if el.get("id") is None:
             continue
         role = str(el.get("role") or "")
         if role in _NON_INTERACTIVE_ROLES:
             continue
-        out.append(el)
-        if len(out) >= MAX_CHOICE_CANDIDATES:
-            break
-    return out
+        if _ax_label(el):
+            labeled.append(el)
+        else:
+            unlabeled.append(el)
+    chosen = labeled if labeled else unlabeled
+    return chosen[:MAX_CHOICE_CANDIDATES]
 
 
 def _softmax(logits: dict[str, float], temperature: float = 1.0) -> dict[str, float]:
@@ -261,8 +268,9 @@ def _build_choice_prompt(
     """Build a compact single-token choice prompt mapping letters to actions."""
     app = str((frame or {}).get("app") or "unknown")
     modal = bool((frame or {}).get("modal_open", False))
+    clean_task = _strip_done_suffix(task)
     lines = [
-        f"Task: {task}",
+        f"Task: {clean_task or task}",
         f"App: {app} | modal_open={modal}",
     ]
     if history:
@@ -277,9 +285,10 @@ def _build_choice_prompt(
         box_s = f" {box}" if box else ""
         lines.append(f"{letter}: CLICK_AX {ax_id} ({role} {label!r}{box_s})")
         mapping[letter] = Action(op="CLICK_AX", id=ax_id)
-    lines.append("Y: DONE (task is already complete)")
+    if history:
+        lines.append("Y: DONE (task is already complete)")
+        mapping["Y"] = Action(op="DONE", text="system1_done")
     lines.append("Z: ESCALATE (needs typing, multi-step planning, vision, or uncertain)")
-    mapping["Y"] = Action(op="DONE", text="system1_done")
     mapping["Z"] = None
     lines.append("Answer:")
     return "\n".join(lines), mapping
@@ -322,6 +331,7 @@ class BaseSystem1Scorer:
         history: list[str] | tuple[str, ...],
         *,
         allow_multi_turn: bool = False,
+        allow_multi_step: bool = False,
     ) -> tuple[list[dict[str, Any]] | None, str | None, Action | None]:
         """Run shared safety/eligibility gates before scoring candidates.
 
@@ -333,7 +343,8 @@ class BaseSystem1Scorer:
         clean_task = _strip_done_suffix(task)
         if _VISUAL_TASK_RE.search(clean_task):
             return None, "escalate:visual_grounding", None
-        if _COMPLEX_TASK_RE.search(clean_task):
+        block_re = _TYPING_TASK_RE if allow_multi_step else _COMPLEX_TASK_RE
+        if block_re.search(clean_task):
             return None, "escalate:complex_or_typing_task", None
         if history:
             if _check_single_click_completed(task, ax, history):
@@ -344,6 +355,10 @@ class BaseSystem1Scorer:
         if not candidates:
             return None, "escalate:no_interactive_ax", None
         return candidates, None, None
+
+    async def warmup(self) -> None:
+        """Optionally preload weights and compile shaders before timed tasks start."""
+        return None
 
     async def score_action(
         self,
@@ -539,6 +554,14 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
                 option_logits[opt] = float(last_logits[tid].item())
         return _softmax(option_logits, temperature=1.0)
 
+    async def warmup(self) -> None:
+        """Load MLX weights and run one tiny forward pass to compile Metal shaders."""
+        def _warm() -> None:
+            self._ensure_loaded()
+            _ = self._single_pass_probs("Reply A.\nAnswer:", ["A", "Z"])
+
+        await asyncio.to_thread(_warm)
+
     async def score_action(
         self,
         task: str,
@@ -550,7 +573,7 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         t0 = time.perf_counter()
         ax_list = list(ax if ax is not None else (frame or {}).get("ax", []))
         candidates, reason, shortcut = self._preflight(
-            task, frame, ax_list, history, allow_multi_turn=True
+            task, frame, ax_list, history, allow_multi_turn=True, allow_multi_step=True
         )
         if shortcut is not None:
             return System1Decision(
@@ -695,7 +718,7 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
         t0 = time.perf_counter()
         ax_list = list(ax if ax is not None else (frame or {}).get("ax", []))
         candidates, reason, shortcut = self._preflight(
-            task, frame, ax_list, history, allow_multi_turn=True
+            task, frame, ax_list, history, allow_multi_turn=True, allow_multi_step=True
         )
         if shortcut is not None:
             return System1Decision(

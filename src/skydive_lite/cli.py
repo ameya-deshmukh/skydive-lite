@@ -203,6 +203,8 @@ async def _execute_task(
         b_kw = _supported_kwargs(BridgeClient.__init__, {"dry_run": dry_run, "hud": hud})
         bridge = await BridgeClient(**b_kw).start()
     try:
+        if system1 is not None and hasattr(system1, "warmup"):
+            await system1.warmup()
         orch = Orchestrator(
             planner=planner, bridge=bridge, telemetry=telemetry, dry_run=dry_run,
             allow_apps=args.allow_app, max_epochs=args.max_epochs, fanout=args.fanout,
@@ -448,6 +450,8 @@ async def _run_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "hud": bool(args.hud), "on_event": _make_ticker(args), "system1": system1,
     })
     try:
+        if system1 is not None and hasattr(system1, "warmup"):
+            await system1.warmup()
         result = await run_bench(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any bench failure as JSON
         return 1, {"ok": False, "error": str(exc)}
@@ -520,6 +524,8 @@ async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]
         "out_dir": Path(args.out_dir) if args.out_dir else None,
     })
     try:
+        if system1 is not None and hasattr(system1, "warmup"):
+            await system1.warmup()
         result = await run_real_bench(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any real-bench failure as JSON
         return 1, {"ok": False, "error": str(exc)}
