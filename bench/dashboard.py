@@ -400,6 +400,7 @@ function renderPareto(sums) {
     out += `<polyline points="${front.map(s=>`${sx(s.costPerTask)},${sy(s.succPct)}`).join(" ")}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="6,4"/>`;
   }
   const placed = [], minLy = pt + 18, maxLy = pt + ph - 22;
+  const allDots = sums.map(d => [sx(d.costPerTask), sy(d.succPct)]);
   const offsets = [0, 36, -36, 72, -72, 108, -108, 144, -144, 180, -180, 216, -216, 252, -252];
   sums.forEach((s, i) => {
     const x = sx(s.costPerTask), y = sy(s.succPct), col = cfgColor(s.config, i);
@@ -417,9 +418,10 @@ function renderPareto(sums) {
     let bestLy = baseLy, bestGap = -1;
     for (const off of offsets) {
       const cand = Math.max(minLy, Math.min(maxLy, baseLy + off));
+      const hitsDot = allDots.some(([px, py]) => (px >= xLo - 10 && px <= xHi + 10) && (py >= cand - 14 && py <= cand + 24));
       const ov = placed.filter(([px0,px1]) => !(xHi < px0-8 || xLo > px1+8)).map(([,,py]) => Math.abs(cand-py));
-      const gap = ov.length ? Math.min(...ov) : 999;
-      if (gap >= 34) { bestLy = cand; break; }
+      const gap = hitsDot ? 0 : (ov.length ? Math.min(...ov) : 999);
+      if (!hitsDot && gap >= 34) { bestLy = cand; break; }
       if (gap > bestGap) { bestGap = gap; bestLy = cand; }
     }
     const ly = bestLy;

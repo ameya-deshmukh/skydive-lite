@@ -62,7 +62,7 @@ demo: ## Print copy-pasteable live hackathon demo commands (see docs/DEMO_SCRIPT
 	@echo "=== Skydive-Lite Live Hackathon Demo (4-5 min) ==="
 	@echo "1. Doctor check:"
 	@echo "   uv run skydive-lite doctor"
-	@echo "2. Sub-60ms Local MLX System-1 (Suite A, $$0.00/task):"
+	@echo '2. Sub-60ms Local MLX System-1 (Suite A, $$0.00/task):'
 	@echo "   uv run --with mlx-lm skydive-lite bench --suite a --trials 5 --live --hud --pretty --system1 mlx --system1-adapter /tmp/s1_adapter"
 	@echo "3. Live Real-App Pipeline + Safety (Safari CRM + Vault BGRA Blackout + Terminal rm -rf + Voice):"
 	@echo "   uv run --with mlx-lm skydive-lite real-bench --live --tasks R4,R6,R8,R9,R10 --trials 1 --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter --hud --pretty"

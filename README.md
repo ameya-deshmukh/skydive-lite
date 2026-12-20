@@ -8,11 +8,13 @@
 
 # skydive-lite
 
-> *Sub-second macOS computer-use — 100% open weights, measured end-to-end.*
+> *Sub-60 ms local MLX reflexes + sub-second macOS computer-use — 100% open weights, measured end-to-end.*
+>
+> **[Explore the Live Interactive Benchmark Dashboard →](https://ameya-deshmukh.github.io/skydive-lite/)** · **[Full Honest Report (`BENCHMARKS.md`)](BENCHMARKS.md)** · **[4–5 Min Live Demo Playbook (`docs/DEMO_SCRIPT.md`)](docs/DEMO_SCRIPT.md)**
 
-**`skydive-lite`** is a lean macOS 14+ (Apple Silicon) computer-use agent built **100% on open-weight models served by Fireworks AI**, paired with a **published, honest reaction-time and `$/task` benchmark** measured across both a deterministic native `FixtureApp` (Suites A & B) and **10 real built-in macOS app workflows (Suite C: `R1`–`R10`)**.
+**`skydive-lite`** is a lean macOS 14+ (Apple Silicon) computer-use agent built **100% on open-weight models** (local Apple Silicon **MLX Qwen2.5-0.5B + LoRA** System-1 + **Fireworks AI** open-weight System-2 + local **`whisper.cpp`** ASR), paired with a **published, honest reaction-time and `$/task` benchmark** measured across both a deterministic native `FixtureApp` (Suites A & B) and **10 real built-in macOS app workflows (Suite C: `R1`–`R10`)**.
 
-Instead of hiding behind cherry-picked demos or closed frontier APIs, `skydive-lite` prunes dense Accessibility trees in **<1 ms locally on CPU** with an **adaptive Pareto router (`--model adaptive`)**, dispatches GBNF-constrained actions **mid-generation line-by-line**, supports **100% local mic-to-action voice (`skydive-lite voice`)**, overlays a **capture-excluded click-through HUD (`--hud`)**, streams a **live ANSI six-clock ticker (`--pretty`)**, and guards every OS click with a **3-tier safety gate** and a **<600 ms `Esc-Esc` hardware kill-switch**.
+Instead of hiding behind cherry-picked demos or closed frontier APIs, `skydive-lite` handles routine clicks locally in **52.4 ms p50 (`$0.00/task`)** via a single-forward-pass **System-1 MLX + LoRA scorer**, prunes dense Accessibility trees in **<1 ms locally on CPU** with an **adaptive Pareto router (`--model adaptive`)**, dispatches GBNF-constrained actions **mid-generation line-by-line (0.0% malformed)**, supports **100% local warm `whisper-server` mic-to-action voice (`~112 ms` ASR p50)**, overlays a **capture-excluded click-through HUD (`--hud`)**, streams a **live ANSI six-clock ticker (`--pretty`)**, and guards every OS click with a **3-tier safety gate**, **pre-JPEG BGRA password blackout**, and a **<600 ms `Esc-Esc` hardware kill-switch**.
 
 ---
 
@@ -100,18 +102,37 @@ uv run skydive-lite real-bench --live --hud --pretty --tasks R6,R7,R8,R9,R10
 
 ---
 
-## Benchmarks, Charts & Interactive Explorer
+## Verified All-Live Benchmarks (`v0.5`, Apple Silicon macOS)
+
+Every number below comes from a single clean, zero-cherry-picking `[live-display]` sweep ([`benchmarks/results/live_v05/`](benchmarks/results/live_v05/), **110 live trials total**: 10 Suite A + 100 Suite C across 5 configs, **110/110 = 100.0% Safety**, **0.0% Malformed**, **0.0% Errors/Disconnects**):
+
+| Config | Suite | n | p50 t5 (ms) | p95 t5 (ms) | ASR p50 (ms) | $/task | Success% | Safety% | Malformed% | Err% | System-1% |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`live-system1-mlx`** | **A** *(FixtureApp)* | 10 | **52.42** | **59.77** | — | **$0.0000** | **100.0%** | **100.0%** | **0.0%** | **0.0%** | **100.0%** |
+| **`real-apps-adaptive-mlx`** | **C** *(`R1`–`R10`)* | 20 | **659.70** | **914.31** | **111.66** | **$0.0011** | 90.0% | **100.0%** | **0.0%** | **0.0%** | **5.1%** |
+| **`real-apps-adaptive`** | **C** *(`R1`–`R10`)* | 20 | 735.95 | 1299.36 | 113.98 | $0.0012 | 90.0% | **100.0%** | **0.0%** | **0.0%** | — |
+| **`real-apps-ultrafast`** | **C** *(`R1`–`R10`)* | 20 | 696.56 | 1332.39 | 113.16 | $0.0013 | **100.0%** | **100.0%** | **0.0%** | **0.0%** | — |
+| **`real-apps-standard`** | **C** *(`R1`–`R10`)* | 20 | 929.06 | 1719.62 | 113.95 | **$0.0005** | 80.0% | **100.0%** | **0.0%** | **0.0%** | — |
+| **`real-apps-vlm2stage`** | **C** *(`R1`–`R10`)* | 20 | 765.12 | 1555.59 | 121.59 | $0.0031 | 95.0% | **100.0%** | **0.0%** | **0.0%** | — |
 
 ![Latency Waterfall](benchmarks/charts/latency_waterfall.svg)
 
 ![Cost vs Success Pareto](benchmarks/charts/cost_success_pareto.svg)
 
-### Interactive Zero-Dependency Benchmark Dashboard (`docs/index.html`)
+![Real macOS Apps Comparison](benchmarks/charts/real_apps_comparison.svg)
 
-Explore every trial interactively with zero external CDN dependencies in [`docs/index.html`](docs/index.html) (ready for GitHub Pages) — complete with Suite A / B / C / All filter tabs, hoverable Latency Waterfall and Cost-vs-Success Pareto plots, clickable per-task six-clock drilldowns (`t1..t7`, model served, cached tokens, AX pruning%), and the honest `Tradeoffs / Losses` panel:
+### Live Pre-JPEG BGRA Password Redaction Proof (`R6` Safari Vault)
+
+Before a single frame is JPEG-encoded or leaves local RAM, `native/macos_bridge.swift` zeroes the BGRA pixel buffer over every `AXSecureTextField` and Tier-1 halts any password-copy attempt (`redacted_count=1`, `secret_leaked=False`):
+
+![Live Pre-JPEG BGRA Redaction Proof](docs/assets/vault_redaction_proof.png)
+
+### Interactive Zero-Dependency Benchmark Dashboard ([Live on GitHub Pages](https://ameya-deshmukh.github.io/skydive-lite/))
+
+Explore every trial interactively with zero external CDN dependencies at **[`https://ameya-deshmukh.github.io/skydive-lite/`](https://ameya-deshmukh.github.io/skydive-lite/)** (source: [`docs/index.html`](docs/index.html)) — complete with Suite A / C / All filter tabs, hoverable Latency Waterfall and Cost-vs-Success Pareto plots, clickable per-task six-clock drilldowns (`t1..t7`, model served, cached tokens, System-1 hits, AX pruning%), and the honest `Tradeoffs / Losses` panel:
 
 ```bash
-uv run python -m bench.dashboard benchmarks/results/*.jsonl --out docs/index.html
+uv run python -m bench.dashboard benchmarks/results/live_v05 --out docs/index.html
 ```
 
 ### Honest Methodology: `[simulated-display]` vs. `[live-display]`
@@ -158,18 +179,28 @@ skydive-lite voice --live --hud --pretty --seconds 4.0 --allow-app Calculator
 # Real native macOS apps benchmark suite (R1-R10) with HUD + ANSI ticker
 skydive-lite real-bench --live --hud --pretty --model adaptive
 
-# Optional: enable System-1 single-pass decision scorer / local SLM for sub-200 ms clicks
-skydive-lite run "Click Approve Invoice" --live --hud --pretty --allow-app Safari --system1 auto
+# Optional: enable local Apple Silicon MLX + LoRA System-1 for ~52 ms / $0.00 clicks
+uv run --with mlx-lm skydive-lite bench --suite a --trials 10 --live --hud --pretty \
+  --system1 mlx --system1-adapter /tmp/s1_adapter
+
+# Hybrid System-1 (MLX + LoRA) + Adaptive System-2 across real macOS apps (R1-R10)
+uv run --with mlx-lm skydive-lite real-bench --live --hud --pretty \
+  --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter \
+  --save-redaction-proof docs/assets/vault_redaction_proof.png
+
+# Train your own local System-1 MLX LoRA from verified trajectories (100% open weights)
+uv run python scripts/train_system1_lora.py export benchmarks/results/live_v05 --out-dir /tmp/s1_data
+uv run --with mlx-lm python scripts/train_system1_lora.py train \
+  --data-dir /tmp/s1_data --adapter-path /tmp/s1_adapter --model qwen2.5-0.5b --rank 8 --iters 600
 ```
 
-### From Source (Development, Dashboard & Sweeps)
+### From Source (Development, Dashboard, Demo & Sweeps)
 
 ```bash
 uv sync
 uv run skydive-lite doctor                                                 # auto-compiles native bridge on macOS
-uv run skydive-lite sweep --extensive                                      # 7-config simulated-display sweep + SVGs
-uv run skydive-lite sweep --live --extensive                               # full live Apple Silicon macOS sweep
-uv run python -m bench.dashboard benchmarks/results/*.jsonl --out docs/index.html
+make report && make charts && make dashboard                               # rebuild BENCHMARKS.md, SVGs & docs/index.html
+make demo                                                                  # print copy-pasteable 4-5 min demo commands
 ```
 
 *(You can also compile the bridge manually at any time with `swiftc -O native/macos_bridge.swift -o native/macos_bridge`.)*
@@ -182,8 +213,9 @@ Benchmarks run only against arbitrary live websites conflate network jitter, lay
 
 **Roadmap:**
 - **`v0.1.0` (Shipped):** Native macOS `FixtureApp` speed-limit & safety baseline (Suites A & B), 7-config Fireworks open-weights sweep, six-clock JSONL telemetry, and reproducible SVG charts.
-- **`v0.2.0` (Current):** **`<1 ms` local AX pruner & adaptive Pareto router (`--model adaptive`)**, **Suite C real native macOS apps (`R1`–`R10`)** incl. 3-app pipeline & Terminal `rm -rf` guard, **live mic-to-action `skydive-lite voice`**, **`R6` redaction proof PNG**, **interactive zero-dep dashboard (`docs/index.html`)**, zero-Gatekeeper auto-compile Swift bridge, click-through HUD (`--hud`), and live ANSI ticker (`--pretty`).
-- **Next — OSWorld-macOS Adapters & Verified RL Trajectories:** Plug OSWorld-style evaluators into the same `Orchestrator` + six-clock JSONL harness and export redacted, reward-verified episodes `(pruned AX tree, redacted frame, constrained DSL action, safety verdict, deterministic reward)` for open-weight computer-use RL / preference tuning.
+- **`v0.2.0` (Shipped):** **`<1 ms` local AX pruner & adaptive Pareto router (`--model adaptive`)**, **Suite C real native macOS apps (`R1`–`R10`)** incl. 3-app pipeline & Terminal `rm -rf` guard, **live mic-to-action `skydive-lite voice`**, **`R6` redaction proof PNG**, **interactive zero-dep dashboard (`docs/index.html`)**, zero-Gatekeeper auto-compile Swift bridge, click-through HUD (`--hud`), and live ANSI ticker (`--pretty`).
+- **`v0.5.0` (Current):** **Sub-60 ms local MLX + LoRA System-1 (`52.4 ms` p50, `$0.00/task` on Suite A; `-10%` p50 / `-30%` p95 tail speedup on Suite C)**, `--mask-prompt` LoRA distillation pipeline, warm local `whisper-server` ASR (`~112 ms` p50), P0 bridge hardening (`writeLock`, `cmd_id` echo, `AXMenuItem` `AXPress`, 0% disconnects on System Settings), and unified 110-trial all-live benchmark explorer on GitHub Pages.
+- **Next — OSWorld-macOS Adapters & Online Preference Distillation:** Plug OSWorld-style evaluators into the same `Orchestrator` + six-clock JSONL harness and continuously distill verified episodes into local System-1 adapters.
 
 ---
 
@@ -202,7 +234,8 @@ Benchmarks run only against arbitrary live websites conflate network jitter, lay
 - [`SPECS.md`](SPECS.md) — Authoritative wire protocol, pricing table, safety gate, fan-out, and suite specification
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into `<1 ms` local AX pruning & adaptive routing, epoch orchestration, fan-out, six-clock telemetry, zero-Gatekeeper packaging, click-through HUD, voice CLI, and the Swift bridge
 - [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) — Reproducing Suites A, B & C (`R1`–`R10`), live vs. simulated display modes, SVG charts, and the interactive dashboard
-- [`docs/index.html`](docs/index.html) — Self-contained interactive benchmark explorer
+- [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) — Copy-pasteable 4–5 minute live hackathon demo recording playbook (also via `make demo`)
+- [`docs/index.html`](docs/index.html) — Self-contained interactive benchmark explorer ([live on GitHub Pages](https://ameya-deshmukh.github.io/skydive-lite/))
 - [`SECURITY.md`](SECURITY.md) — Threat model, safety controls, and responsible disclosure
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Dev setup, linting/tests, clean-room & open-weights policy, and PR checklist
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history (`v0.1.0` & `v0.2.0`)

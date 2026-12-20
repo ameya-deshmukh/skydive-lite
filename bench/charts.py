@@ -495,9 +495,10 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     if len(front) >= 2:
         pts = " ".join(f"{sx(s.cost_per_task_usd)},{sy(s.success_pct)}" for s in front)
         body.append(_el("polyline", points=pts, fill="none", stroke="#2563eb", stroke_width=2.2, stroke_dasharray="6,4"))  # noqa: E501
-    # Track placed label bounding boxes (x_lo, x_hi, y_mid) so $0.00 System-1 & $0.0005 Standard
-    # never collide even when close in cost or success%.
+    # Track placed label bounding boxes (x_lo, x_hi, y_mid) AND avoid all data dots
+    # so $0.00 System-1 & Suite C configs never overlap dots or each other.
     placed: list[tuple[float, float, float]] = []
+    all_dots = [(sx(d.cost_per_task_usd), sy(d.success_pct)) for d in summaries]
     min_ly, max_ly = pt + 18.0, pt + ph - 22.0
     for i, s in enumerate(summaries):
         x, y, col = sx(s.cost_per_task_usd), sy(s.success_pct), _config_color(s.config, i)
@@ -531,12 +532,16 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
         best_ly, best_gap = base_ly, -1.0
         for off in offsets:
             cand = max(min_ly, min(max_ly, base_ly + off))
+            hits_dot = any(
+                (x_lo - 10.0 <= px <= x_hi + 10.0) and (cand - 14.0 <= py <= cand + 24.0)
+                for px, py in all_dots
+            )
             overlaps = [
                 abs(cand - py) for px0, px1, py in placed
                 if not (x_hi < px0 - 8.0 or x_lo > px1 + 8.0)
             ]
-            gap = min(overlaps) if overlaps else 999.0
-            if gap >= 36.0:
+            gap = (0.0 if hits_dot else (min(overlaps) if overlaps else 999.0))
+            if not hits_dot and gap >= 36.0:
                 best_ly = cand
                 break
             if gap > best_gap:
