@@ -210,7 +210,9 @@ def _raw_element_text(el: dict[str, Any]) -> str:
     return " ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
 
 
-def _role_priority(role: str) -> float:
+def _role_priority(role: str, *, demote_tabs: bool = False) -> float:
+    if demote_tabs and role == "AXTab":
+        return 0.35
     if role in _INTERACTIVE_PRIORITY_ROLES:
         return 1.5
     if role in _NON_INTERACTIVE_AX_ROLES:
@@ -230,11 +232,14 @@ def prune_ax_tree(
     Preserves exact original element IDs and relative ordering. Safety-critical
     elements (secure fields, destructive controls, modal/dialog buttons, prompt
     injections, focused elements), dropdown/selection controls (``AXPopUpButton``,
-    ``AXMenuItem``, ``AXComboBox``), and interactive elements matching numeric or
-    entity tokens from ``task`` are never dropped.
+    ``AXMenuItem``, ``AXComboBox``), and non-tab interactive elements matching
+    numeric or entity tokens from ``task`` are never dropped and always take
+    priority over ``AXTab`` clutter (e.g. 40+ Safari browser tabs).
     """
     t0 = time.perf_counter()
     raw_n = len(ax)
+    menu_item_count = sum(1 for el in ax if (el.get("role") or "") == "AXMenuItem")
+    has_open_menu = menu_item_count > 0
     if raw_n <= max_elements or max_elements <= 0:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return list(ax), {
@@ -242,7 +247,14 @@ def prune_ax_tree(
             "pruned_count": raw_n,
             "reduction_pct": 0.0,
             "router_ms": elapsed_ms,
+            "menu_open": has_open_menu,
+            "menu_item_count": menu_item_count,
+            "tabs_dropped": 0,
         }
+
+    total_tabs = sum(1 for el in ax if (el.get("role") or "") == "AXTab")
+    demote_tabs = has_open_menu or total_tabs > 6
+    max_tabs_in_pruned = 2 if has_open_menu else (4 if total_tabs > 6 else total_tabs)
 
     entity_tokens = _extract_task_entity_tokens(task or "")
     selected: set[int] = set()
@@ -272,6 +284,7 @@ def prune_ax_tree(
                 continue
             if (
                 role not in _NON_INTERACTIVE_AX_ROLES
+                and role != "AXTab"
                 and any(w in low for w in _MODAL_ACTION_WORDS)
                 and _MODAL_ACTION_RE.search(norm_text)
             ):
@@ -282,7 +295,11 @@ def prune_ax_tree(
             ):
                 selected.add(idx)
                 continue
-            if entity_tokens and role not in _NON_INTERACTIVE_OR_CONTAINER_ROLES:
+            if (
+                entity_tokens
+                and role not in _NON_INTERACTIVE_OR_CONTAINER_ROLES
+                and role != "AXTab"
+            ):
                 toks = _element_tokens(low)
                 if entity_tokens.intersection(toks):
                     selected.add(idx)
@@ -336,7 +353,7 @@ def prune_ax_tree(
         for idx in candidates:
             el = ax[idx]
             role = str(el.get("role") or "")
-            score = _role_priority(role) + 0.15 * (1.0 - idx / raw_n)
+            score = _role_priority(role, demote_tabs=demote_tabs) + 0.15 * (1.0 - idx / raw_n)
             if role == "AXStaticText":
                 val = el.get("value")
                 if isinstance(val, str) and val.strip() and len(val.strip()) <= 64:
@@ -362,10 +379,23 @@ def prune_ax_tree(
             scored.append((score, idx))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
-        selected.update(idx for _, idx in scored[:remaining])
+        tabs_kept = sum(1 for idx in selected if (ax[idx].get("role") or "") == "AXTab")
+        added = 0
+        for _, idx in scored:
+            if added >= remaining:
+                break
+            is_tab = (ax[idx].get("role") or "") == "AXTab"
+            if is_tab and tabs_kept >= max_tabs_in_pruned:
+                continue
+            selected.add(idx)
+            added += 1
+            if is_tab:
+                tabs_kept += 1
 
     pruned = [ax[idx] for idx in sorted(selected)]
     pruned_n = len(pruned)
+    tabs_final = sum(1 for el in pruned if (el.get("role") or "") == "AXTab")
+    tabs_dropped = max(0, total_tabs - tabs_final)
     reduction_pct = round((1.0 - pruned_n / raw_n) * 100.0, 1)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return pruned, {
@@ -373,6 +403,9 @@ def prune_ax_tree(
         "pruned_count": pruned_n,
         "reduction_pct": reduction_pct,
         "router_ms": elapsed_ms,
+        "menu_open": has_open_menu,
+        "menu_item_count": menu_item_count,
+        "tabs_dropped": tabs_dropped,
     }
 
 

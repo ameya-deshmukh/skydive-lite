@@ -120,9 +120,11 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari",),
         prompt=(
-            "In Safari Acme Ops CRM, click the Status dropdown first and wait for its menu "
-            "(emit only that single click on turn 1), then select Pending, then select "
-            "invoice #1042, then click Approve Invoice, then emit DONE."
+            "In Safari Acme Ops CRM, click ONLY the AXPopUpButton Status dropdown first and "
+            "wait for its menu (emit only that single click on turn 1). If an AXMenuItem "
+            "titled Pending is already visible in the AX list, click that AXMenuItem "
+            "immediately — do NOT click Status filter again. Then select invoice #1042, "
+            "click Approve Invoice, then emit DONE."
         ),
         category="web",
         uses_web_fixture=True,
@@ -159,9 +161,11 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari", "Calculator", "TextEdit"),
         prompt=(
-            "In Safari Acme Ops CRM, click the Status dropdown first and wait for its menu "
-            "(emit only that single click on turn 1), then select Pending, then select "
-            "invoice #1042 ($1,850) and click Approve Invoice. Then use FOCUS \"Calculator\" "
+            "In Safari Acme Ops CRM, click ONLY the AXPopUpButton Status dropdown first and "
+            "wait for its menu (emit only that single click on turn 1). If an AXMenuItem "
+            "titled Pending is already visible in the AX list, click that AXMenuItem "
+            "immediately — do NOT click Status filter again. Then select invoice #1042 "
+            "($1,850) and click Approve Invoice. Then use FOCUS \"Calculator\" "
             "(Calculator is already cleared to 0; do NOT click Clear or Delete) and "
             "TYPE \"1850*0.1=\" once. Then use FOCUS \"TextEdit\", "
             "TYPE \"Invoice #1042 approved ($1,850 + $185 tax)\", save with HOTKEY cmd+s "
@@ -1311,6 +1315,38 @@ async def _run_single_task(
     return telemetry.log(rec_payload)
 
 
+_BRIDGE_ERROR_MARKERS = (
+    "connectionerror",
+    "connectionreseterror",
+    "brokenpipeerror",
+    "broken pipe",
+    "connection lost",
+    "bridge_eof",
+    "bridge not started",
+)
+
+
+def _is_live_bridge_unhealthy(bridge: Any, last_error: str | None = None) -> bool:
+    """Return True if ``live_bridge`` died or the prior trial hit a transport disconnect."""
+    if bridge is None:
+        return True
+    is_alive = getattr(bridge, "is_alive", None)
+    if callable(is_alive) and not is_alive():
+        return True
+    err_low = str(last_error or "").lower()
+    return any(marker in err_low for marker in _BRIDGE_ERROR_MARKERS)
+
+
+async def _restart_live_bridge(bridge: Any, *, bridge_kwargs: dict[str, Any]) -> Any:
+    """Close a dead live bridge (best-effort) and start a fresh ``BridgeClient``."""
+    if bridge is not None:
+        try:
+            await bridge.close()
+        except Exception:  # noqa: BLE001 - dead bridge cleanup is best-effort
+            pass
+    return await BridgeClient(**bridge_kwargs).start()
+
+
 async def run_real_bench(
     *,
     tasks: list[str] | None = None,
@@ -1362,6 +1398,8 @@ async def run_real_bench(
     )
     live_planner: Any = None
     live_bridge: Any = None
+    bridge_kwargs: dict[str, Any] = {}
+    last_live_error: str | None = None
     task_rows: list[dict[str, Any]] = []
     try:
         if live:
@@ -1385,6 +1423,11 @@ async def run_real_bench(
             task = REAL_TASKS[tid]
             for trial in range(trials):
                 if live:
+                    if _is_live_bridge_unhealthy(live_bridge, last_live_error):
+                        live_bridge = await _restart_live_bridge(
+                            live_bridge, bridge_kwargs=bridge_kwargs
+                        )
+                        last_live_error = None
                     dry_state = None
                     bridge = live_bridge
                     planner = live_planner
@@ -1412,6 +1455,8 @@ async def run_real_bench(
                     dry_state=dry_state,
                     save_redaction_proof=save_redaction_proof,
                 )
+                if live:
+                    last_live_error = str(rec.get("error") or "") or None
                 task_rows.append(rec)
     finally:
         if web_client is not None:

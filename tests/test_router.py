@@ -424,3 +424,62 @@ def test_prune_ax_tree_pins_numeric_and_calculator_entity_tokens() -> None:
     for eid in (901, 902, 903, 904, 905, 906):
         assert eid in kept_ids, f"interactive entity element {eid} was dropped"
 
+
+def test_prune_ax_tree_65_node_safari_crm_40plus_tabs_and_open_select_menu() -> None:
+    """40+ Safari AXTabs (even matching CRM title) must never crowd out open AXMenuItems."""
+    nodes: list[dict[str, Any]] = []
+    # 44 Safari AXTab elements (many matching "Acme Ops CRM" / "Approve" in title!)
+    for idx in range(44):
+        title = (
+            f"Acme Ops — Invoice Approval CRM ({idx})"
+            if idx % 2 == 0
+            else f"Safari Tab {idx}"
+        )
+        nodes.append({
+            "id": 100 + idx, "role": "AXTab", "title": title, "box": [idx * 10, 0, 80, 24],
+        })
+
+    # 15 toolbar / page chrome controls
+    for idx in range(15):
+        nodes.append({
+            "id": 200 + idx,
+            "role": "AXButton" if idx % 2 == 0 else "AXStaticText",
+            "title": f"Safari toolbar item {idx}",
+            "box": [10, 40 + idx * 12, 100, 20],
+        })
+
+    # 6 critical CRM controls + open <select> popup menu items at the tail
+    nodes.extend([
+        {"id": 7, "role": "AXPopUpButton", "title": "Status filter", "value": "All",
+         "box": [480, 120, 140, 32]},
+        {"id": 601, "role": "AXMenuItem", "title": "All", "box": [480, 152, 140, 22]},
+        {"id": 602, "role": "AXMenuItem", "title": "Pending", "box": [480, 174, 140, 22]},
+        {"id": 603, "role": "AXMenuItem", "title": "Paid", "box": [480, 196, 140, 22]},
+        {"id": 22, "role": "AXButton", "title": "Select invoice #1042",
+         "box": [640, 240, 110, 30]},
+        {"id": 29, "role": "AXButton", "title": "Approve Invoice",
+         "box": [640, 340, 140, 36]},
+    ])
+    assert len(nodes) == 65
+
+    task = (
+        "In Safari Acme Ops CRM, click ONLY the AXPopUpButton Status dropdown first. "
+        "If an AXMenuItem titled Pending is already visible, click that AXMenuItem "
+        "immediately, then select invoice #1042, click Approve Invoice, then emit DONE."
+    )
+    pruned, stats = prune_ax_tree(nodes, task, max_elements=25)
+    assert stats["raw_count"] == 65
+    assert stats["pruned_count"] == len(pruned) <= 25
+    assert stats["router_ms"] < 5.0
+    assert stats["menu_open"] is True
+    assert stats["menu_item_count"] == 3
+    assert stats["tabs_dropped"] >= 40
+
+    kept_ids = {el["id"] for el in pruned}
+    for required_id in (7, 601, 602, 603, 22, 29):
+        assert required_id in kept_ids, f"critical Safari CRM/menu id {required_id} was pruned"
+
+    kept_tabs = [el for el in pruned if el.get("role") == "AXTab"]
+    assert len(kept_tabs) <= 2
+
+

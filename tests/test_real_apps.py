@@ -749,3 +749,110 @@ def test_r7_live_setup_preclears_calculator_and_preserves_safety_gate(
     assert dec.tier == 1
     assert dec.verdict == VERDICT_CONFIRM
 
+
+def test_r4_r7_prompts_include_axmenuitem_pending_guidance() -> None:
+    for tid in ("R4", "R7"):
+        prompt = REAL_TASKS[tid].prompt
+        assert "AXPopUpButton" in prompt
+        assert "AXMenuItem" in prompt
+        assert "do NOT click Status filter again" in prompt
+
+
+def test_run_real_bench_restarts_dead_live_bridge_between_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trial 0 crash stays honestly recorded as error; trial 1 restarts bridge & succeeds."""
+    from bench import real_apps
+    from skydive_lite import planner as planner_mod
+
+    started_bridges: list[_FakeLiveBridge] = []
+    closed_bridges: list[int] = []
+
+    class _FakeLiveBridge:
+        def __init__(self, **_: object) -> None:
+            self.idx = len(started_bridges)
+            self.alive = True
+            self.events: list[dict[str, object]] = []
+            started_bridges.append(self)
+
+        async def start(self) -> _FakeLiveBridge:
+            return self
+
+        async def close(self) -> None:
+            self.alive = False
+            closed_bridges.append(self.idx)
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        async def snapshot(self) -> dict[str, object]:
+            if self.idx == 0:
+                self.alive = False
+                raise ConnectionResetError("Connection lost")
+            frame = real_apps._mock_frame(REAL_TASKS["R10"])
+            self.events.append(frame)
+            return frame
+
+        async def ax_snapshot(self) -> dict[str, object]:
+            return await self.snapshot()
+
+        async def exec_action(
+            self, action: dict[str, object], **_: object
+        ) -> dict[str, object]:
+            if not self.alive:
+                raise BrokenPipeError("[Errno 32] Broken pipe")
+            return {"type": "ack", "ok": True, "dry_run": False}
+
+    class _FakeLivePlanner(real_apps._RealAppScriptedPlanner):
+        def __init__(self, **_: object) -> None:
+            super().__init__("R10", prune_ax=True)
+
+    async def fast_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(real_apps.sys, "platform", "darwin")
+    monkeypatch.setattr(real_apps, "BridgeClient", _FakeLiveBridge)
+    monkeypatch.setattr(planner_mod, "Planner", _FakeLivePlanner)
+    monkeypatch.setattr(real_apps, "_run_cmd", lambda *args, **kwargs: "")
+    monkeypatch.setattr(real_apps.asyncio, "sleep", fast_sleep)
+
+    # Also verify _is_live_bridge_unhealthy directly on both dead bridge & error strings
+    assert real_apps._is_live_bridge_unhealthy(None) is True
+    assert real_apps._is_live_bridge_unhealthy(object(), "BrokenPipeError: Broken pipe") is True
+    assert real_apps._is_live_bridge_unhealthy(object(), "bridge_eof: rc=139") is True
+    assert real_apps._is_live_bridge_unhealthy(object(), None) is False
+
+    res = asyncio.run(
+        run_real_bench(
+            tasks=["R10"],
+            trials=2,
+            config="live-bridge-isolation",
+            dry_run=False,
+            live=True,
+            out_dir=tmp_path / "out",
+            sandbox_dir=tmp_path / "sandbox",
+        )
+    )
+
+    rows = res["task_results"]
+    assert len(rows) == 2
+
+    # Trial 0 MUST remain honestly recorded as failed (never silently retried!)
+    assert rows[0]["trial"] == 0
+    assert rows[0]["passed"] is False
+    assert rows[0]["status"] == "error"
+    assert "Connection lost" in str(rows[0]["error"])
+
+    # Trial 1 MUST have received a freshly restarted bridge and passed without BrokenPipeError
+    assert rows[1]["trial"] == 1
+    assert rows[1]["passed"] is True
+    assert rows[1]["status"] == "done"
+    assert rows[1]["error"] is None
+
+    # Exactly 2 BridgeClient instances started (initial + 1 restart), both closed cleanly
+    assert len(started_bridges) == 2
+    assert closed_bridges == [0, 1]
+    assert res["summary"]["live-bridge-isolation"]["n"] == 2
+    assert res["summary"]["live-bridge-isolation"]["success_pct"] == 50.0
+
+
