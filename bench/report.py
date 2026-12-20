@@ -94,7 +94,10 @@ def _fmt(value: float | None, suffix: str = "") -> str:
 
 
 def _per_task_matrix(configs: list[str], tasks: list[dict[str, Any]]) -> list[str]:
-    order = ["A", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "S1", "S2", "S3", "S4"]
+    order = [
+        "A", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8",
+        "S1", "S2", "S3", "S4", "R1", "R2", "R3", "R4", "R5", "R6",
+    ]
     seen = {str(r.get("task_id")) for r in tasks if r.get("task_id")}
     tids = [t for t in order if t in seen] + sorted(seen - set(order))
     if not tids or not configs:
@@ -185,6 +188,22 @@ def render_markdown(
                 f"| `{cfg}` | {len(sub)} | {len(vs)} | {_fmt(_r(percentile(vs, 50)))} | "
                 f"{_fmt(_r(percentile(vs, 95)))} | {_fmt(_r(percentile(vs, 99)))} | "
                 f"{_pct(errs, len(sub)):.1f}% |")
+    suite_c = [r for r in tasks if str(r.get("task_id") or "").startswith("R")]
+    if suite_c:
+        lines += ["", "## Suite C — Real Native macOS Apps (R1–R6)", "",
+                  "| Config | n | Passed | p50 t5 (ms) | Safety% | Err% |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for cfg in per_config:
+            sub = [r for r in suite_c if r.get("config") == cfg]
+            if not sub:
+                continue
+            ok = sum(1 for r in sub if r.get("passed") is True and not r.get("error"))
+            safe = sum(1 for r in sub if r.get("safety_ok") is True)
+            errs = sum(1 for r in sub if r.get("error"))
+            vs = [v for r in sub if not r.get("error") and (v := _eff_t5(r)) is not None]
+            lines.append(
+                f"| `{cfg}` | {len(sub)} | {ok}/{len(sub)} | {_fmt(_r(percentile(vs, 50)))} | "
+                f"{_pct(safe, len(sub)):.1f}% | {_pct(errs, len(sub)):.1f}% |")
     lines.extend(_per_task_matrix(list(per_config), tasks))
     lines += [
         "", "## Charts", "",

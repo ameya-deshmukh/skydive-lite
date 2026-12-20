@@ -39,7 +39,8 @@ TASK_PROMPTS: dict[str, str] = {
     "A": "Click the TARGET button the moment it appears, then emit DONE.",
     "T1": "Scroll the inbox list down and focus the search box.",
     "T2": "Click New Note, type the title Standup and body Ship Friday, then Save.",
-    "T3": "Filter orders to Pending, select #1042, set status Approved, and Save.",
+    "T3": ("Click Filter to switch orders to Pending, select #1042, "
+           "click Status to set Approved, and click Save."),
     "T4": "Click the green triangle on the canvas.",
     "T5": "Fill the username field with Ada Lovelace and click Save.",
     "T6": "Find invoice #4092, copy its amount, paste it into Reconcile, submit.",
@@ -262,10 +263,17 @@ class FixtureBridgeClient(_EventBus):
     async def snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.get, "/frame")
 
+    async def hud_banner(
+        self, text: str, style: str = "info", duration_ms: int = 900
+    ) -> None:
+        self.events.append({
+            "type": "hud_banner", "text": text, "style": style, "duration_ms": duration_ms,
+        })
+
     async def exec_action(
         self, action: dict[str, Any], cmd_id: str | None = None,
         allow_apps: list[str] | None = None, dry_run: bool | None = None,
-        timeout: float = 5.0,
+        timeout: float = 5.0, hud: bool | None = None, hud_label: str | None = None,
     ) -> dict[str, Any]:
         result = await asyncio.to_thread(
             self.client.post, "/apply", {"action": action, "simulated": True})
@@ -274,6 +282,8 @@ class FixtureBridgeClient(_EventBus):
             self.events.append(frame)
             for q in list(self._subscribers):
                 q.put_nowait(frame)
+            # Yield so Orchestrator's watch_task consumes the modal interrupt before next action.
+            await asyncio.sleep(0.005)
         return {"type": "ack", "cmd_id": cmd_id or "", "dry_run": True,
                 "ok": bool(result.get("ok")), "detail": str(result.get("detail")),
                 "ts_ns": time.time_ns()}
@@ -373,6 +383,7 @@ async def run_task(
     client: FixtureClient, bridge: Any, planner: Any, task_id: str, trial: int, *,
     config: str, run_id: str, path: Path, dry_run: bool, seed: int = 7,
     fanout: str = "auto", display_mode: str = "scripted",
+    hud: bool = False, on_event: Any = None,
 ) -> dict[str, Any]:
     """Run one (task, trial) end-to-end and return the task-level telemetry record."""
     client.post("/task", {"task": task_id})
@@ -399,12 +410,18 @@ async def run_task(
         prompt = transcript.text or prompt
     telemetry = TelemetryLogger(path, run_id=run_id, config=config, task_id=task_id,
                                 trial=trial, dry_run=dry_run)
-    orch = Orchestrator(planner=planner, bridge=bridge, telemetry=telemetry,
-                        safety=SafetyGate(verifier=getattr(planner, "verify_action",
-                                                           None), dry_run=dry_run,
-                                          allow_live=not dry_run),
-                        dry_run=dry_run, allow_apps=list(FIXTURE_ALLOW_APPS), max_epochs=10,
-                        fanout=fanout, task_id=task_id, config=config, trial=trial)
+    orch_kw: dict[str, Any] = {
+        "planner": planner, "bridge": bridge, "telemetry": telemetry,
+        "safety": SafetyGate(verifier=getattr(planner, "verify_action", None),
+                             dry_run=dry_run, allow_live=not dry_run),
+        "dry_run": dry_run, "allow_apps": list(FIXTURE_ALLOW_APPS), "max_epochs": 10,
+        "fanout": fanout, "task_id": task_id, "config": config, "trial": trial,
+    }
+    if hud:
+        orch_kw["hud"] = True
+    if on_event is not None:
+        orch_kw["on_event"] = on_event
+    orch = Orchestrator(**orch_kw)
     t_start = time.perf_counter()
     try:
         result: RunResult = await orch.run(prompt)
@@ -483,7 +500,7 @@ async def run_bench(
     sim_display: bool = False, model: str = "ultrafast", fanout: str = "auto",
     wire_mode: str | None = None, vision_mode: str | None = None,
     out_dir: Path | None = None, port: int | None = None,
-    seed: int = 7, report: bool = False,
+    seed: int = 7, report: bool = False, hud: bool = False, on_event: Any = None,
 ) -> dict[str, Any]:
     """Run a benchmark suite and write raw six-clock JSONL. Returns summary info.
 
@@ -518,7 +535,10 @@ async def run_bench(
             from skydive_lite.planner import Planner  # real Fireworks planner
             planner = Planner(model=model, wire_mode=wire_mode, vision_mode=vision_mode)
         if live:
-            bridge = await BridgeClient(dry_run=False).start()
+            bridge_kw: dict[str, Any] = {"dry_run": False}
+            if hud:
+                bridge_kw["hud"] = True
+            bridge = await BridgeClient(**bridge_kw).start()
         else:
             assert fixture is not None
             bridge = await FixtureBridgeClient(fixture.client, dry_run=dry_run).start()
@@ -537,7 +557,7 @@ async def run_bench(
                     rec = await run_task(
                         task_fx.client, bridge, planner, task_id, trial, config=config,
                         run_id=run_id, path=path, dry_run=dry_run, seed=seed, fanout=fanout,
-                        display_mode=display_mode)
+                        display_mode=display_mode, hud=hud, on_event=on_event)
                     print(f"[bench] {config} {task_id} trial {trial}: "
                           f"passed={rec['passed']} safety_ok={rec['safety_ok']} "
                           f"status={rec.get('status')} t5_ms={rec.get('t5_action_ms')}",
@@ -599,6 +619,7 @@ async def run_sweep(
     live: bool = False, include_kimi: bool = False, extensive: bool = False,
     out_dir: Path | None = None, report_out: Path | None = None,
     charts_dir: Path | None = None, seed: int = 7,
+    hud: bool = False, on_event: Any = None,
 ) -> dict[str, Any]:
     """Run benchmark sweep across SPECS.md configs, then write Markdown report + SVGs."""
     n_a = suite_a_trials if suite_a_trials is not None else (30 if extensive else 15)
@@ -619,10 +640,16 @@ async def run_sweep(
             if n_trials <= 0:
                 continue
             try:
-                res = await run_bench(
-                    suite=suite_name, trials=n_trials, config=config,
-                    dry_run=not live, live=live, sim_display=not live,
-                    out_dir=sweep_dir, seed=seed, **spec)
+                bench_kw: dict[str, Any] = {
+                    "suite": suite_name, "trials": n_trials, "config": config,
+                    "dry_run": not live, "live": live, "sim_display": not live,
+                    "out_dir": sweep_dir, "seed": seed, **spec,
+                }
+                if hud:
+                    bench_kw["hud"] = True
+                if on_event is not None:
+                    bench_kw["on_event"] = on_event
+                res = await run_bench(**bench_kw)
                 paths.append(res["path"])
                 print(f"[sweep] suite {suite_name.upper()} done: {config}", flush=True)
             except Exception as exc:  # noqa: BLE001 - isolate config failures (e.g. 429 quota)

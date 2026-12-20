@@ -16,6 +16,7 @@ CONFIG_ORDER = (
     "deepseek-standard-fan1", "deepseek-ultrafast-fan1", "deepseek-ultrafast-fan3",
     "deepseek-ultrafast-vlm2stage", "deepseek-ultrafast-unguided",
     "nexus-auto-fireworks", "kimi-ultrafast-fan1",
+    "real-apps-standard", "real-apps-ultrafast", "real-apps-ultrafast-fan3", "real-apps-kimi",
 )
 STAGES = (
     ("t1_asr_ms", "ASR (t1)", "#6366f1"), ("t2_obs_ms", "Obs (t2)", "#0ea5e9"),
@@ -186,11 +187,11 @@ def _el(tag: str, text: str | None = None, **attrs: Any) -> str:
 def _svg(w: int, h: int, title: str, sub: str, body: list[str]) -> str:
     css = (
         "text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}"  # noqa: E501
-        ".t{font-size:17.5px;font-weight:700;fill:#0f172a;letter-spacing:-0.2px}"
-        ".sub{font-size:11.5px;fill:#334155}"
-        ".lbl{font-size:12px;font-weight:600;fill:#0f172a}"
-        ".sm{font-size:10.5px;fill:#334155}"
-        ".err{font-size:10.5px;font-weight:600;fill:#dc2626}"
+        ".t{font-size:18px;font-weight:700;fill:#0f172a;letter-spacing:-0.2px}"
+        ".sub{font-size:12px;fill:#334155}"
+        ".lbl{font-size:12.5px;font-weight:600;fill:#0f172a}"
+        ".sm{font-size:12px;fill:#334155}"
+        ".err{font-size:12px;font-weight:600;fill:#dc2626}"
     )
     hdr = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
@@ -198,20 +199,24 @@ def _svg(w: int, h: int, title: str, sub: str, body: list[str]) -> str:
         + _el("rect", x=0.5, y=0.5, width=w - 1, height=h - 1, rx=12, fill="#ffffff",
               stroke="#cbd5e1", stroke_width=1.2)
         + _el("text", title, x=24, y=32, class_="t")
-        + _el("text", sub, x=24, y=50, class_="sub")
-        + _el("line", x1=24, y1=60, x2=w - 24, y2=60, stroke="#e2e8f0", stroke_width=1)
+        + _el("text", sub, x=24, y=52, class_="sub")
+        + _el("line", x1=24, y1=62, x2=w - 24, y2=62, stroke="#e2e8f0", stroke_width=1)
     )
     return hdr + "".join(body) + "</svg>\n"
 
 
+def _fmt_outlier(ms: float) -> str:
+    return f"→ {ms / 1000.0:.1f}s" if ms >= 1000.0 else f"→ {ms:.0f}ms"
+
+
 def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
     """Render Standard vs Ultra-fast six-clock Latency Waterfall SVG with 500ms target."""
-    w, pl, pr, top, rh = 980, 225, 240, 74, 58
-    pw, h = w - pl - pr, max(230, top + max(1, len(summaries)) * rh + 76)
+    w, pl, pr, top, rh = 1080, 248, 286, 82, 62
+    pw, h = w - pl - pr, max(240, top + max(1, len(summaries)) * rh + 82)
     title = "Skydive-Lite — Six-Clock Latency Waterfall (Standard vs Ultra-Fast)"
     sub = "Median stages (t1–t6) + t5_action p50/p95/p99 | Honest counts incl. 429s/timeouts"
     if not summaries:
-        return _svg(w, h, title, sub, [_el("text", "No records found", x=w / 2, y=135, text_anchor="middle", class_="lbl")])  # noqa: E501
+        return _svg(w, h, title, sub, [_el("text", "No records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501
     p95_hi = max(
         (max(s.p95_ms or 0.0, sum(s.stage_medians_ms.values())) for s in summaries), default=0.0
     )
@@ -224,20 +229,20 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
 
     for i in range(6):
         val, x = x_max * i / 5, sx(x_max * i / 5)
-        body.extend([_el("line", x1=x, y1=top, x2=x, y2=pb, stroke="#e2e8f0"), _el("text", f"{val:.0f}ms", x=x, y=pb + 16, text_anchor="middle", class_="sm")])  # noqa: E501
+        body.extend([_el("line", x1=x, y1=top, x2=x, y2=pb, stroke="#e2e8f0"), _el("text", f"{val:.0f}ms", x=x, y=pb + 18, text_anchor="middle", class_="sm")])  # noqa: E501
     tx = sx(500.0)
     body.extend([
         _el("line", x1=tx, y1=top - 6, x2=tx, y2=pb + 4, stroke="#059669", stroke_width=1.8, stroke_dasharray="5,4"),  # noqa: E501
-        _el("text", "500ms Target", x=tx + 4, y=top - 9, class_="sm", fill="#059669", font_weight=700),  # noqa: E501
+        _el("text", "500ms Target", x=tx + 5, y=top - 9, class_="sm", fill="#059669", font_weight=700),  # noqa: E501
     ])
     for i, s in enumerate(summaries):
-        y, cy = top + i * rh, top + i * rh + 25
+        y, cy = top + i * rh, top + i * rh + 26
         if i % 2:
             body.append(_el("rect", x=14, y=y, width=w - 28, height=rh, fill="#f8fafc", rx=4))
         et = f"n={s.total_trials} err={s.err_count} (429:{s.rate_limit_count},to:{s.timeout_count})"
         body.extend([
-            _el("text", s.config, x=pl - 12, y=cy + 4, text_anchor="end", class_="lbl"),
-            _el("text", et, x=pl - 12, y=cy + 19, text_anchor="end", class_="err" if s.err_count else "sm"),  # noqa: E501
+            _el("text", s.config, x=pl - 12, y=cy + 3, text_anchor="end", class_="lbl"),
+            _el("text", et, x=pl - 12, y=cy + 20, text_anchor="end", class_="err" if s.err_count else "sm"),  # noqa: E501
         ])
         if s.p50_ms is None:
             msg = f"NO VALID LATENCY — ALL {s.total_trials} TRIALS ERRORED"
@@ -250,30 +255,38 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
                 if seg > 0:
                     op = 0.55 if key == "t6_feedback_ms" else 0.92
                     bw = round(max(1.0, sx(cur + seg) - sx(cur)), 1)
-                    body.append(_el("rect", x=sx(cur), y=y + 13, width=bw, height=22, fill=color, fill_opacity=op))  # noqa: E501
+                    body.append(_el("rect", x=sx(cur), y=y + 14, width=bw, height=22, fill=color, fill_opacity=op))  # noqa: E501
                     cur += seg
-            x50, x95, x99 = sx(s.p50_ms), sx(s.p95_ms or s.p50_ms), sx(s.p99_ms or s.p50_ms)
+            x50, x95 = sx(s.p50_ms), sx(s.p95_ms or s.p50_ms)
+            clipped = s.p99_ms is not None and s.p99_ms > x_max
+            x99 = sx(s.p99_ms or s.p50_ms)
             dia = f"{x50},{cy - 5} {x50 + 5},{cy} {x50},{cy + 5} {x50 - 5},{cy}"
+            body.append(_el("line", x1=x50, y1=cy, x2=x95 if clipped else x99, y2=cy, stroke="#0f172a", stroke_width=1.6))  # noqa: E501
+            if clipped and s.p99_ms is not None:
+                body.extend([
+                    _el("line", x1=x95, y1=cy, x2=x99 - 2, y2=cy, stroke="#dc2626", stroke_width=1.8, stroke_dasharray="4,3"),  # noqa: E501
+                    _el("text", _fmt_outlier(s.p99_ms), x=x99 - 4, y=cy - 8, text_anchor="end", class_="err"),  # noqa: E501
+                ])
+            else:
+                body.append(_el("line", x1=x99, y1=cy - 5, x2=x99, y2=cy + 5, stroke="#0f172a", stroke_width=2))  # noqa: E501
             body.extend([
-                _el("line", x1=x50, y1=cy, x2=x99, y2=cy, stroke="#0f172a", stroke_width=1.6),
                 _el("polygon", points=dia, fill="#0f172a"),
-                _el("circle", cx=x95, cy=cy, r=3.6, fill="#fff", stroke="#0f172a", stroke_width=1.6),  # noqa: E501
-                _el("line", x1=x99, y1=cy - 5, x2=x99, y2=cy + 5, stroke="#0f172a", stroke_width=2),
+                _el("circle", cx=x95, cy=cy, r=3.8, fill="#fff", stroke="#0f172a", stroke_width=1.6),  # noqa: E501
             ])
             stats = f"p50={s.p50_ms:.0f} | p95={s.p95_ms:.0f} | p99={s.p99_ms:.0f}ms"
         meta = f"succ={s.success_pct:.1f}% | safe={s.safety_pct:.1f}% | mal={s.malformed_pct:.1f}%"
-        body.extend([_el("text", stats, x=w - pr + 12, y=cy + 3, class_="lbl"), _el("text", meta, x=w - pr + 12, y=cy + 18, class_="sm")])  # noqa: E501
-    ly = pb + 42
+        body.extend([_el("text", stats, x=w - pr + 14, y=cy + 3, class_="lbl"), _el("text", meta, x=w - pr + 14, y=cy + 20, class_="sm")])  # noqa: E501
+    ly = pb + 46
     for i, (_, label, color) in enumerate(STAGES):
-        lx = 24 + i * 94
-        body.extend([_el("rect", x=lx, y=ly - 9, width=11, height=11, rx=2, fill=color), _el("text", label, x=lx + 15, y=ly, class_="sm")])  # noqa: E501
+        lx = 24 + i * 108
+        body.extend([_el("rect", x=lx, y=ly - 10, width=12, height=12, rx=2, fill=color), _el("text", label, x=lx + 16, y=ly, class_="sm")])  # noqa: E501
     body.append(_el("text", "◆ p50   ○ p95   | p99 (t5_action_ms)", x=w - 24, y=ly, text_anchor="end", class_="sm"))  # noqa: E501
     return _svg(w, h, title, sub, body)
 
 
 def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     """Render Cost ($/task) vs Honest Success% Pareto Frontier SVG."""
-    w, h, pl, pr, pt, pb = 920, 520, 76, 42, 76, 84
+    w, h, pl, pr, pt, pb = 980, 540, 82, 44, 82, 88
     pw, ph = w - pl - pr, h - pt - pb
     title = "Skydive-Lite — Cost vs. Success Pareto Frontier"
     sub = "Mean $/task (X) vs Honest Success% (Y) | All trials incl. 429s/timeouts in denominator"
@@ -284,17 +297,17 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     sy = lambda p: round(pt + ph - (max(0.0, min(100.0, p)) / 100.0) * ph, 1)  # noqa: E731
     body = [
         _el("rect", x=pl, y=pt, width=pw, height=ph, fill="#f8fafc", stroke="#cbd5e1"),
-        _el("text", "↖ Better (Cheaper & Higher)", x=pl + 10, y=pt + 18, class_="sm", fill="#059669", font_weight=600),  # noqa: E501
+        _el("text", "↖ Better (Cheaper & Higher)", x=pl + 12, y=pt + 20, class_="sm", fill="#059669", font_weight=600),  # noqa: E501
     ]
     for pct in (0, 25, 50, 75, 100):
         y = sy(pct)
         body.extend([_el("line", x1=pl, y1=y, x2=pl + pw, y2=y, stroke="#e2e8f0"), _el("text", f"{pct}%", x=pl - 10, y=y + 4, text_anchor="end", class_="sm")])  # noqa: E501
     for i in range(6):
         c, x = max_c * i / 5, sx(max_c * i / 5)
-        body.extend([_el("line", x1=x, y1=pt, x2=x, y2=pt + ph, stroke="#e2e8f0"), _el("text", f"${c:.4f}", x=x, y=pt + ph + 18, text_anchor="middle", class_="sm")])  # noqa: E501
+        body.extend([_el("line", x1=x, y1=pt, x2=x, y2=pt + ph, stroke="#e2e8f0"), _el("text", f"${c:.4f}", x=x, y=pt + ph + 20, text_anchor="middle", class_="sm")])  # noqa: E501
     body.extend([
-        _el("text", "Mean Cost per Task ($/task)", x=pl + pw / 2, y=h - 40, text_anchor="middle", class_="lbl"),  # noqa: E501
-        _el("text", "Honest Success Rate (%)", x=20, y=pt + ph / 2, text_anchor="middle", class_="lbl", transform=f"rotate(-90 20 {pt + ph / 2:.1f})"),  # noqa: E501
+        _el("text", "Mean Cost per Task ($/task)", x=pl + pw / 2, y=h - 42, text_anchor="middle", class_="lbl"),  # noqa: E501
+        _el("text", "Honest Success Rate (%)", x=22, y=pt + ph / 2, text_anchor="middle", class_="lbl", transform=f"rotate(-90 22 {pt + ph / 2:.1f})"),  # noqa: E501
     ])
     front = compute_pareto_frontier(summaries)
     fnames = {s.config for s in front}
@@ -305,18 +318,18 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     for i, s in enumerate(summaries):
         x, y, col = sx(s.cost_per_task_usd), sy(s.success_pct), PALETTE[i % len(PALETTE)]
         if s.config in fnames:
-            body.append(_el("circle", cx=x, cy=y, r=10.5, fill="#2563eb", fill_opacity=0.14, stroke="#2563eb", stroke_width=1.5))  # noqa: E501
-        body.append(_el("circle", cx=x, cy=y, r=6, fill=col, stroke="#ffffff", stroke_width=1.8))
-        anc = "end" if x > pl + pw * 0.68 else "start"
-        dx = -13 if anc == "end" else 13
-        ly = max(pt + 26, min(pt + ph - 22, y + (-12 if y > pt + 50 else 18)))
+            body.append(_el("circle", cx=x, cy=y, r=11, fill="#2563eb", fill_opacity=0.14, stroke="#2563eb", stroke_width=1.5))  # noqa: E501
+        body.append(_el("circle", cx=x, cy=y, r=6.5, fill=col, stroke="#ffffff", stroke_width=1.8))
+        anc = "end" if x > pl + pw * 0.65 else "start"
+        dx = -14 if anc == "end" else 14
+        ly = max(pt + 30, min(pt + ph - 24, y + (-14 if y > pt + 56 else 20)))
         for px, py in placed:
-            if abs((x + dx) - px) < 230 and abs(ly - py) < 28:
-                cand = ly + 28 if ly + 28 <= pt + ph - 22 else ly - 28
-                ly = max(pt + 26, min(pt + ph - 22, cand))
+            if abs((x + dx) - px) < 270 and abs(ly - py) < 32:
+                cand = ly + 32 if ly + 32 <= pt + ph - 24 else ly - 32
+                ly = max(pt + 30, min(pt + ph - 24, cand))
         placed.append((x + dx, ly))
         det = f"Succ {s.success_pct:.1f}% | ${s.cost_per_task_usd:.4f} | Safe {s.safety_pct:.1f}% | Mal {s.malformed_pct:.1f}% | Err {s.err_pct:.1f}%"  # noqa: E501
-        body.extend([_el("text", s.config, x=x + dx, y=ly, text_anchor=anc, class_="lbl"), _el("text", det, x=x + dx, y=ly + 13, text_anchor=anc, class_="sm")])  # noqa: E501
+        body.extend([_el("text", s.config, x=x + dx, y=ly, text_anchor=anc, class_="lbl"), _el("text", det, x=x + dx, y=ly + 15, text_anchor=anc, class_="sm")])  # noqa: E501
     body.append(_el("text", "Blue halo & dashed curve = Pareto frontier. Safety%/Mal%/Err% use full denominator.", x=24, y=h - 14, class_="sm"))  # noqa: E501
     return _svg(w, h, title, sub, body)
 
@@ -329,7 +342,12 @@ def generate_charts(
     if suite == "a":
         recs = [r for r in recs if r.get("task_id") == "A"]
     elif suite == "b":
-        recs = [r for r in recs if r.get("task_id") != "A"]
+        recs = [
+            r for r in recs
+            if r.get("task_id") != "A" and not str(r.get("task_id") or "").startswith("R")
+        ]
+    elif suite == "c":
+        recs = [r for r in recs if str(r.get("task_id") or "").startswith("R")]
     summaries = summarize_configs(recs)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -343,7 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Generate skydive-lite SVG charts from JSONL.")
     ap.add_argument("inputs", nargs="+", help="Six-clock JSONL file(s) or directories.")
     ap.add_argument("--out-dir", default="benchmarks/charts", help="Output directory for SVGs.")
-    ap.add_argument("--suite", choices=("all", "a", "b"), default="all")
+    ap.add_argument("--suite", choices=("all", "a", "b", "c"), default="all")
     args = ap.parse_args(argv)
     for name, path in generate_charts(args.inputs, args.out_dir, suite=args.suite).items():
         print(f"{name}: {path}")

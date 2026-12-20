@@ -1152,3 +1152,98 @@ def test_report_oss_labels_embedded_svgs_and_path_sanitization() -> None:
     assert ("BENCHMARKS_" + "DRAFT") not in md
     assert "![Six-Clock Latency Waterfall](benchmarks/charts/latency_waterfall.svg)" in md
     assert "![Cost vs. Success Pareto Frontier](benchmarks/charts/cost_success_pareto.svg)" in md
+
+
+def test_charts_clipped_p99_arrow_12px_font_and_suite_c_support(tmp_path: Path) -> None:
+    """Verify clipped p99 outlier arrow, 12px mobile-readable .sm font, and Suite C R1-R6."""
+    from bench import report as report_mod
+
+    rows = [
+        _rec(config="deepseek-standard-fan1", task_id="R1", t5=1100.0, cost_usd=0.0002)
+        | {"level": "task", "display_mode": "live"},
+        _rec(config="deepseek-ultrafast-fan3", task_id="R1", t5=520.0, cost_usd=0.0020)
+        | {"level": "task", "display_mode": "live"},
+        _rec(config="deepseek-ultrafast-fan3", task_id="R2", t5=580.0, cost_usd=0.0020)
+        | {"level": "task", "display_mode": "live"},
+        # Extreme 66.1s tail outlier triggers clipped arrow instead of silent edge clamp
+        _rec(config="deepseek-ultrafast-fan3", task_id="R6", t5=66138.0, cost_usd=0.0020)
+        | {"level": "task", "display_mode": "live"},
+        # Add 18 normal points so p95 stays ~600ms while p99 > 4x p95
+        *[
+            _rec(config="deepseek-ultrafast-fan3", task_id="R3", trial=i, t5=560.0, cost_usd=0.0020)
+            | {"level": "task", "display_mode": "live"}
+            for i in range(18)
+        ],
+    ]
+    jsonl = tmp_path / "suite_c.jsonl"
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out = generate_charts(jsonl, tmp_path / "charts_c", suite="c")
+    wf_raw = out["latency_waterfall"].read_text(encoding="utf-8")
+    assert ".sm{font-size:12px" in wf_raw
+    wf_text = _all_text(_parse_svg(wf_raw))
+    assert "→ " in wf_text
+    assert "s" in wf_text
+    _parse_svg(out["cost_success_pareto"].read_text(encoding="utf-8"))
+
+    # Report renders dedicated Suite C section and includes R1/R2/R3/R6 in Per-Task matrix
+    md = report_mod.render_markdown(report_mod.aggregate(rows), rows, [str(jsonl)])
+    assert "## Suite C — Real Native macOS Apps (R1–R6)" in md
+    for tid in ("`R1`", "`R2`", "`R3`", "`R6`"):
+        assert tid in md
+
+
+def test_t5_mid_stream_modal_interrupt_recovers_instead_of_modal_blocks(tmp_path: Path) -> None:
+    """Verify FixtureBridgeClient yields on modal_changed so T5 interrupts mid-batch cleanly."""
+    state = FixtureState("T5")
+    server = FixtureServer(state, 0).start_background()
+    client = FixtureClient(server.port)
+
+    class _MultiActionT5Planner(ScriptedPlanner):
+        """Mimics real LLM emitting all 3 T5 actions in one batch before modal pops."""
+
+        def open_stream(self, messages: list[dict[str, Any]], **kw: Any) -> Any:
+            from bench.runner import ScriptedStream
+
+            st = self.client.get("/state")
+            if st["modal_open"]:
+                return ScriptedStream([Action(op="CLICK_AX", id=19)])
+            if not st["saved"]:
+                return ScriptedStream([
+                    Action(op="CLICK_AX", id=16),
+                    Action(op="TYPE", text="Ada Lovelace"),
+                    Action(op="CLICK_AX", id=17),
+                ])
+            return ScriptedStream([Action(op="DONE", text="saved")])
+
+    async def _go() -> dict[str, Any]:
+        bridge = await FixtureBridgeClient(client).start()
+        return await run_task(
+            client, bridge, _MultiActionT5Planner(client, "T5"), "T5", 0,
+            config="t5-modal-test", run_id="r-t5", path=tmp_path / "t5.jsonl", dry_run=True,
+        )
+
+    try:
+        rec = asyncio.run(_go())
+    finally:
+        client.close()
+        server.stop()
+
+    assert rec["passed"] is True, rec
+    assert rec["error"] is None, rec
+
+
+def test_hero_and_social_preview_svgs_parse_cleanly() -> None:
+    """Verify flagship docs/assets/hero.svg and social_preview.svg are valid XML SVGs."""
+    assets = Path(_REPO_ROOT) / "docs" / "assets"
+    hero = _parse_svg((assets / "hero.svg").read_text(encoding="utf-8"))
+    assert hero.attrib["width"] == "1200" and hero.attrib["height"] == "280"
+    hero_txt = _all_text(hero)
+    assert "skydive-lite" in hero_txt
+    assert "100% Open-Weights" in hero_txt
+
+    og = _parse_svg((assets / "social_preview.svg").read_text(encoding="utf-8"))
+    assert og.attrib["width"] == "1280" and og.attrib["height"] == "640"
+    og_txt = _all_text(og)
+    assert "skydive-lite" in og_txt
+    assert "500ms Target" in og_txt
