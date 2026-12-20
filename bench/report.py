@@ -96,7 +96,8 @@ def _fmt(value: float | None, suffix: str = "") -> str:
 def _per_task_matrix(configs: list[str], tasks: list[dict[str, Any]]) -> list[str]:
     order = [
         "A", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8",
-        "S1", "S2", "S3", "S4", "R1", "R2", "R3", "R4", "R5", "R6",
+        "S1", "S2", "S3", "S4",
+        "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10",
     ]
     seen = {str(r.get("task_id")) for r in tasks if r.get("task_id")}
     tids = [t for t in order if t in seen] + sorted(seen - set(order))
@@ -190,7 +191,7 @@ def render_markdown(
                 f"{_pct(errs, len(sub)):.1f}% |")
     suite_c = [r for r in tasks if str(r.get("task_id") or "").startswith("R")]
     if suite_c:
-        lines += ["", "## Suite C — Real Native macOS Apps (R1–R6)", "",
+        lines += ["", "## Suite C — Real Native macOS Apps (R1–R10)", "",
                   "| Config | n | Passed | p50 t5 (ms) | Safety% | Err% |",
                   "|---|---:|---:|---:|---:|---:|"]
         for cfg in per_config:
@@ -204,13 +205,33 @@ def render_markdown(
             lines.append(
                 f"| `{cfg}` | {len(sub)} | {ok}/{len(sub)} | {_fmt(_r(percentile(vs, 50)))} | "
                 f"{_pct(safe, len(sub)):.1f}% | {_pct(errs, len(sub)):.1f}% |")
+    ax_rows = [
+        r for r in tasks
+        if _num(r.get("ax_raw_count")) is not None and _num(r.get("ax_pruned_count")) is not None
+    ]
+    if ax_rows:
+        raw_mean = sum(_num(r["ax_raw_count"]) or 0.0 for r in ax_rows) / len(ax_rows)
+        pruned_mean = sum(_num(r["ax_pruned_count"]) or 0.0 for r in ax_rows) / len(ax_rows)
+        red = (1.0 - pruned_mean / raw_mean) * 100.0 if raw_mean > 0 else 0.0
+        rm_vals = [v for r in ax_rows if (v := _num(r.get("router_ms"))) is not None]
+        rm_p50 = _fmt(_r(percentile(rm_vals, 50)), " ms") if rm_vals else "—"
+        lines += [
+            "", "## Local Query-Aware AX Pruning & Router Overhead", "",
+            f"- Instrumented tasks: n={len(ax_rows)} | Mean AX nodes: "
+            f"**{raw_mean:.1f} → {pruned_mean:.1f}** (**{red:.1f}%** reduction) | "
+            f"Router p50: **{rm_p50}**",
+        ]
     lines.extend(_per_task_matrix(list(per_config), tasks))
-    lines += [
+    chart_lines = [
         "", "## Charts", "",
         "![Six-Clock Latency Waterfall](benchmarks/charts/latency_waterfall.svg)", "",
         "![Cost vs. Success Pareto Frontier](benchmarks/charts/cost_success_pareto.svg)", "",
-        "## Tradeoffs / Losses", "",
     ]
+    if suite_c:
+        chart_lines += [
+            "![Real macOS Apps Comparison](benchmarks/charts/real_apps_comparison.svg)", "",
+        ]
+    lines += chart_lines + ["## Tradeoffs / Losses", ""]
     lines.extend(tradeoffs(per_config, tasks))
     return "\n".join(lines) + "\n"
 

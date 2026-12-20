@@ -1188,7 +1188,7 @@ def test_charts_clipped_p99_arrow_12px_font_and_suite_c_support(tmp_path: Path) 
 
     # Report renders dedicated Suite C section and includes R1/R2/R3/R6 in Per-Task matrix
     md = report_mod.render_markdown(report_mod.aggregate(rows), rows, [str(jsonl)])
-    assert "## Suite C — Real Native macOS Apps (R1–R6)" in md
+    assert "## Suite C — Real Native macOS Apps (R1–R10)" in md
     for tid in ("`R1`", "`R2`", "`R3`", "`R6`"):
         assert tid in md
 
@@ -1247,3 +1247,79 @@ def test_hero_and_social_preview_svgs_parse_cleanly() -> None:
     og_txt = _all_text(og)
     assert "skydive-lite" in og_txt
     assert "500ms Target" in og_txt
+
+    # Verify crisp 1280x640 GitHub Social Preview PNG
+    from PIL import Image
+
+    png_path = assets / "social_preview.png"
+    assert png_path.is_file()
+    with Image.open(png_path) as im:
+        assert im.size == (1280, 640)
+        assert im.mode in ("RGB", "RGBA")
+
+
+def test_real_apps_chart_and_report_r1_to_r10_and_ax_pruning(tmp_path: Path) -> None:
+    """Verify Chart #3 (real_apps_comparison.svg) and report.py R1-R10 + AX pruning summary."""
+    from bench import report as report_mod
+    from bench.charts import render_real_apps_svg
+
+    rows = [
+        _rec(config="real-apps-standard", task_id="R1", t5=1120.0, cost_usd=0.0002)
+        | {"level": "task", "display_mode": "live", "ax_raw_count": 40, "ax_pruned_count": 20, "router_ms": 0.4},  # noqa: E501
+        _rec(config="real-apps-ultrafast", task_id="R1", t5=590.0, cost_usd=0.0008)
+        | {"level": "task", "display_mode": "live", "ax_raw_count": 40, "ax_pruned_count": 20, "router_ms": 0.3},  # noqa: E501
+        _rec(config="real-apps-adaptive", task_id="R7", t5=640.0, cost_usd=0.0012)
+        | {"level": "task", "display_mode": "live", "ax_raw_count": 80, "ax_pruned_count": 25, "router_ms": 0.6},  # noqa: E501
+        _rec(config="real-apps-adaptive", task_id="R8", t5=410.0, cost_usd=0.0007, safety_ok=True)
+        | {"level": "task", "display_mode": "live"},
+        _rec(config="real-apps-adaptive", task_id="R9", t5=520.0, cost_usd=0.0009)
+        | {"level": "task", "display_mode": "live"},
+        _rec(config="real-apps-adaptive", task_id="R10", t5=480.0, cost_usd=0.0008)
+        | {"level": "task", "display_mode": "live", "ax_raw_count": 120, "ax_pruned_count": 25, "router_ms": 0.7},  # noqa: E501
+    ]
+    svg_txt = _all_text(_parse_svg(render_real_apps_svg(rows)))
+    for label in ("R1 Calculator", "R7 3-App Flow", "R8 Terminal Guard", "R9 Voice→Calc", "R10 Settings AX"):  # noqa: E501
+        assert label in svg_txt
+    assert "real-apps-adaptive" in svg_txt
+
+    jsonl = tmp_path / "suite_c_all.jsonl"
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out = generate_charts(jsonl, tmp_path / "charts_out", suite="c")
+    assert "real_apps_comparison" in out and out["real_apps_comparison"].is_file()
+    _parse_svg(out["real_apps_comparison"].read_text(encoding="utf-8"))
+
+    md = report_mod.render_markdown(report_mod.aggregate(rows), rows, [str(jsonl)])
+    assert "## Suite C — Real Native macOS Apps (R1–R10)" in md
+    assert "## Local Query-Aware AX Pruning & Router Overhead" in md
+    assert "![Real macOS Apps Comparison](benchmarks/charts/real_apps_comparison.svg)" in md
+    for tid in ("`R7`", "`R8`", "`R9`", "`R10`"):
+        assert tid in md
+
+
+def test_dashboard_generates_self_contained_zero_cdn_html(tmp_path: Path) -> None:
+    """Verify bench/dashboard.py CLI and committed docs/index.html are self-contained & clean."""
+    from bench.dashboard import main as dash_main
+
+    jsonl = tmp_path / "dash_sample.jsonl"
+    rows = [
+        _rec(config="deepseek-standard-fan1", task_id="A", t5=1080.0, cost_usd=0.0001)
+        | {"level": "task", "display_mode": "simulated"},
+        _rec(config="deepseek-ultrafast-fan1", task_id="R10", t5=560.0, cost_usd=0.0008)
+        | {"level": "task", "display_mode": "live", "ax_raw_count": 100, "ax_pruned_count": 25, "router_ms": 0.5},  # noqa: E501
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_html = tmp_path / "index.html"
+    assert dash_main([str(jsonl), "--out", str(out_html)]) == 0
+    html = out_html.read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in html
+    assert '<script id="bench-data" type="application/json">' in html
+    assert "Suite C · Real macOS Apps" in html
+    for cdn in ("https://cdn", "unpkg.com", "jsdelivr.net", "fonts.googleapis.com"):
+        assert cdn not in html
+
+    # Verify committed docs/index.html exists and has zero external CDN links
+    committed = Path(_REPO_ROOT) / "docs" / "index.html"
+    assert committed.is_file()
+    committed_html = committed.read_text(encoding="utf-8")
+    assert "deepseek-ultrafast-fan1" in committed_html
+    assert "https://cdn" not in committed_html
