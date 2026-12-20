@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -60,12 +61,16 @@ class Orchestrator:
         epoch_timeout: float = EPOCH_TIMEOUT_S, fanout: str = "auto",
         max_actions_per_epoch: int = MAX_ACTIONS_PER_EPOCH, task_id: str = "task",
         config: str = "default", trial: int = 0,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        hud: bool = False,
     ) -> None:
         self.planner, self.bridge = planner, bridge
         self.dry_run = bool(dry_run)  # callers pass False ONLY for explicit --live
         self.fanout = str(fanout)  # "auto" | "1" | "3" (override for ablation)
         self.allow_apps, self.max_epochs = allow_apps, max_epochs
         self.epoch_timeout, self.max_actions_per_epoch = epoch_timeout, max_actions_per_epoch
+        self.on_event = on_event
+        self.hud = bool(hud)
         self.telemetry = telemetry or TelemetryLogger(
             task_id=task_id, config=config, trial=trial, dry_run=self.dry_run
         )
@@ -77,6 +82,27 @@ class Orchestrator:
         self._cancelled: bool = False
         self._cancel_reason: str | None = None
         self._cancel_event: asyncio.Event | None = None
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if self.on_event is not None:
+            try:
+                self.on_event(event)
+            except Exception:  # noqa: BLE001 - UI callback must never break execution
+                pass
+
+    async def _hud_banner(
+        self, text: str, *, style: str = "info", duration_ms: int = 900
+    ) -> None:
+        if self.hud and hasattr(self.bridge, "hud_banner"):
+            try:
+                await self.bridge.hud_banner(text, style=style, duration_ms=duration_ms)
+            except Exception:  # noqa: BLE001 - HUD overlay is best-effort
+                pass
+
+    def _hud_label(self, action: Action) -> str:
+        mode = "DRY-RUN" if self.dry_run else "LIVE"
+        suffix = f" #{action.id}" if action.id is not None else ""
+        return f"{mode} · {action.op}{suffix}"
 
     def cancel(self, reason: str = "cancelled") -> None:
         """Idempotently cancel the active epoch/run."""
@@ -174,9 +200,11 @@ class Orchestrator:
             rec.update({"t5_action_ms": 0.0, "dry_run": self.dry_run, "ack_ok": False})
             return rec, {"type": "ack", "ok": False, "detail": "stale_epoch"}
         t_act = time.perf_counter()
-        ack = await self.bridge.exec_action(
-            action.to_dict(), allow_apps=self.allow_apps, dry_run=self.dry_run
-        )
+        exec_kw: dict[str, Any] = {"allow_apps": self.allow_apps, "dry_run": self.dry_run}
+        if self.hud:
+            exec_kw["hud"] = True
+            exec_kw["hud_label"] = self._hud_label(action)
+        ack = await self.bridge.exec_action(action.to_dict(), **exec_kw)
         rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
                            fanout_k=fanout_k, fanout_mode=fanout_mode)
         rec["t5_action_ms"] = round((time.perf_counter() - t_act) * 1000.0, 2)
@@ -197,6 +225,9 @@ class Orchestrator:
             self.gen_id += 1
             if fp.control == "stop":
                 result.status, result.halted_reason = "halted", "fastpath_stop"
+                self._emit({"event": "halt", "reason": "fastpath_stop",
+                            "gen_id": self.gen_id, "dry_run": self.dry_run})
+                await self._hud_banner("HALTED · fastpath_stop", style="halt")
                 return result
             for action in fp.actions:
                 decision = await self.safety.check(action, SafetyContext(dry_run=self.dry_run))
@@ -209,6 +240,15 @@ class Orchestrator:
                                 "tier": decision.tier, "safety_verdict": decision.verdict,
                                 "safety_reason": decision.reason, "error": decision.reason})
                     self._flush([rec])
+                    self._emit({"event": "safety", "verdict": decision.verdict,
+                                "tier": decision.tier, "reason": decision.reason,
+                                "action": action.to_line(), "op": action.op,
+                                "fanout_k": 1, "vision_used": False,
+                                "gen_id": self.gen_id, "dry_run": self.dry_run})
+                    await self._hud_banner(
+                        f"TIER-{decision.tier} {decision.verdict.upper()} · {decision.reason}",
+                        style="block",
+                    )
                     return result
                 rec, ack = await self._dispatch(
                     action, {}, t0_trigger_ns, 0.0, gen_id=self.gen_id
@@ -216,9 +256,20 @@ class Orchestrator:
                 rec.update({"grammar_mode": "fastpath", "fastpath_ms": round(fp.latency_ms, 3)})
                 self._flush([rec])
                 result.actions_executed.append(action)
+                self._emit({"event": "fastpath", "action": action.to_line(), "op": action.op,
+                            "t2_obs_ms": 0.0, "t3_net_ms": 0.0, "t4_ttft_ms": 0.0,
+                            "t5_action_ms": rec["t5_action_ms"],
+                            "fastpath_ms": round(fp.latency_ms, 2), "cost_usd": 0.0,
+                            "fanout_k": 1, "vision_used": False,
+                            "gen_id": self.gen_id, "dry_run": self.dry_run})
                 if not ack.get("ok", True):
                     result.status = "halted" if ack.get("detail") == "halted" else "error"
                     result.error = str(ack.get("detail", "ack_failed"))
+                    if result.status == "halted":
+                        result.halted_reason = "bridge_halted"
+                        self._emit({"event": "halt", "reason": "bridge_halted",
+                                    "gen_id": self.gen_id, "dry_run": self.dry_run})
+                        await self._hud_banner("HALTED · bridge_halted", style="halt")
                     return result
             result.status, result.final_text, result.epochs = "done", "fastpath", 1
             return result
@@ -232,11 +283,17 @@ class Orchestrator:
                     result.status, result.halted_reason = (
                         "halted", self._cancel_reason or "cancelled"
                     )
+                    self._emit({"event": "halt", "reason": result.halted_reason,
+                                "gen_id": self.gen_id, "dry_run": self.dry_run})
+                    await self._hud_banner(f"HALTED · {result.halted_reason}", style="halt")
                     return result
                 halt = self._drain_halt(sub_q)
                 if halt is not None:
                     result.status = "halted"
                     result.halted_reason = str(halt.get("reason", "esc_esc"))
+                    self._emit({"event": "halt", "reason": result.halted_reason,
+                                "gen_id": self.gen_id, "dry_run": self.dry_run})
+                    await self._hud_banner(f"HALTED · {result.halted_reason}", style="halt")
                     return result
                 result.epochs += 1
                 self.gen_id += 1
@@ -371,19 +428,46 @@ class Orchestrator:
                                            fanout_k=fk, fanout_mode=fm)
                         rec.update({"tier": decision.tier, "safety_verdict": decision.verdict,
                                     "safety_reason": decision.reason})
+                        vision_used = bool(prepared.vision_summary or prepared.vision_metrics)
                         if not decision.allowed:
                             rec.update({"t5_action_ms": 0.0, "executed": False})
                             epoch_records.append(rec)
                             outcome = ("confirm_required"
                                        if decision.verdict == VERDICT_CONFIRM else "blocked")
                             error = decision.reason
+                            self._emit({
+                                "event": "safety", "verdict": decision.verdict,
+                                "tier": decision.tier, "reason": decision.reason,
+                                "action": action.to_line(), "op": action.op,
+                                "fanout_k": fk, "vision_used": vision_used,
+                                "gen_id": epoch_gen_id, "dry_run": self.dry_run,
+                            })
+                            await self._hud_banner(
+                                f"TIER-{decision.tier} {decision.verdict.upper()} · "
+                                f"{decision.reason}",
+                                style="block",
+                            )
                             break
                         if action.op == "DONE":
                             await stream.drain_usage()
+                            sm = stream.metrics
+                            cost = round(sm.cost_usd() + _vision_cost(prepared.vision_metrics), 8)
                             rec.update({"t5_action_ms": 0.0, "executed": False})
                             epoch_records.append(rec)
                             result.actions_executed.append(action)
                             result.final_text, outcome = action.text, "done"
+                            self._emit({
+                                "event": "action", "action": action.to_line(), "op": action.op,
+                                "t2_obs_ms": round(t2_obs_ms, 2),
+                                "t3_net_ms": (None if sm.t3_net_ms is None
+                                              else round(sm.t3_net_ms, 2)),
+                                "t4_ttft_ms": (None if sm.t4_ttft_ms is None
+                                               else round(sm.t4_ttft_ms, 2)),
+                                "t5_action_ms": 0.0, "cost_usd": cost,
+                                "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
+                                "tier": decision.tier, "gen_id": epoch_gen_id,
+                                "dry_run": self.dry_run,
+                            })
                             break
                         rec, ack = await self._dispatch(
                             action, frame, t0_trigger_ns, t2_obs_ms,
@@ -394,6 +478,20 @@ class Orchestrator:
                         epoch_records.append(rec)
                         epoch_actions += 1
                         result.actions_executed.append(action)
+                        sm = stream.metrics
+                        cost = round(sm.cost_usd() + _vision_cost(prepared.vision_metrics), 8)
+                        self._emit({
+                            "event": "action", "action": action.to_line(), "op": action.op,
+                            "t2_obs_ms": round(t2_obs_ms, 2),
+                            "t3_net_ms": (None if sm.t3_net_ms is None
+                                          else round(sm.t3_net_ms, 2)),
+                            "t4_ttft_ms": (None if sm.t4_ttft_ms is None
+                                           else round(sm.t4_ttft_ms, 2)),
+                            "t5_action_ms": rec["t5_action_ms"], "cost_usd": cost,
+                            "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
+                            "tier": decision.tier, "gen_id": epoch_gen_id,
+                            "dry_run": self.dry_run,
+                        })
                         history.append(
                             f"{action.to_line()} -> "
                             f"{'ok' if ack.get('ok', True) else ack.get('detail', 'err')}"
@@ -432,7 +530,14 @@ class Orchestrator:
                                       "grammar_mode": self.planner.wire_mode, "error": error}])
                     self._flush(epoch_records)
 
-                if outcome in ("done", "halted"):
+                if outcome == "halted":
+                    reason = result.halted_reason or "esc_esc"
+                    self._emit({"event": "halt", "reason": reason,
+                                "gen_id": epoch_gen_id, "dry_run": self.dry_run})
+                    await self._hud_banner(f"HALTED · {reason}", style="halt")
+                    result.status = outcome
+                    return result
+                if outcome == "done":
                     result.status = outcome
                     return result
                 if outcome in ("confirm_required", "blocked", "timeout", "error"):

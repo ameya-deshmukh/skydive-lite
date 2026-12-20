@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +16,98 @@ from .bridge_client import BridgeClient, MockBridgeClient, bridge_binary, run_br
 from .orchestrator import Orchestrator
 from .planner import VISION_MODES, WIRE_MODES, Planner
 from .telemetry import TelemetryLogger
+
+_ANSI = {
+    "reset": "\x1b[0m",
+    "dim": "\x1b[2m",
+    "green": "\x1b[1;32m",
+    "cyan": "\x1b[1;36m",
+    "red": "\x1b[1;31m",
+    "amber": "\x1b[1;33m",
+    "blue": "\x1b[1;34m",
+}
+
+
+def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> str:
+    """Format an orchestrator six-clock event into a single-line stderr ticker."""
+    use_color = (not bool(os.environ.get("NO_COLOR"))) if color is None else bool(color)
+
+    def _c(code: str, text: str) -> str:
+        return f"{_ANSI[code]}{text}{_ANSI['reset']}" if use_color else text
+
+    def _ms(val: Any) -> str:
+        return "-" if val is None else f"{float(val):.0f}ms"
+
+    kind = str(event.get("event") or "info")
+    if kind == "halt":
+        reason = str(event.get("reason") or "halted")
+        return f"{_c('red', '[HALT]')} {reason}"
+    if kind == "safety":
+        tier = event.get("tier", 1)
+        verdict = str(event.get("verdict") or "block").upper()
+        action = str(event.get("action") or event.get("op") or "")
+        reason = str(event.get("reason") or "")
+        badge = _c("red", f"[TIER-{tier} {verdict}]")
+        return f"{badge} {action}  {_c('dim', reason)}".rstrip()
+
+    action = str(event.get("action") or event.get("op") or "")
+    dry = bool(event.get("dry_run", True))
+    if kind == "fastpath":
+        badge = _c("cyan", "[FASTPATH]")
+    elif dry:
+        badge = _c("cyan", "[DRY-RUN]")
+    else:
+        badge = _c("green", "[LIVE]")
+
+    clocks = (
+        f"obs={_ms(event.get('t2_obs_ms'))} "
+        f"net={_ms(event.get('t3_net_ms'))} "
+        f"ttft={_ms(event.get('t4_ttft_ms'))} "
+        f"act={_ms(event.get('t5_action_ms'))}"
+    )
+    tags: list[str] = []
+    if int(event.get("fanout_k") or 1) > 1:
+        tags.append(_c("blue", f"K={int(event['fanout_k'])}"))
+    if event.get("vision_used"):
+        tags.append(_c("amber", "VLM"))
+    cost = event.get("cost_usd")
+    cost_str = f"${float(cost):.5f}" if isinstance(cost, (int, float)) else ""
+    parts = [badge, action, _c("dim", clocks), *tags]
+    if cost_str:
+        parts.append(_c("dim", cost_str))
+    return "  ".join(p for p in parts if p)
+
+
+def _make_ticker(args: argparse.Namespace) -> Callable[[dict[str, Any]], None] | None:
+    pretty = getattr(args, "pretty", None)
+    enabled = pretty is True or (pretty is None and sys.stderr.isatty())
+    if not enabled:
+        return None
+    use_color = not bool(os.environ.get("NO_COLOR"))
+
+    def _emit(event: dict[str, Any]) -> None:
+        sys.stderr.write(format_ansi_ticker(event, color=use_color) + "\n")
+        sys.stderr.flush()
+
+    return _emit
+
+
+def _supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    sig = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _add_optics_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--hud", action="store_true", default=False,
+        help="Show non-interactive click-through HUD target overlay (macOS)",
+    )
+    subparser.add_argument(
+        "--pretty", action=argparse.BooleanOptionalAction, default=None,
+        help="Emit live ANSI six-clock ticker on stderr (stdout stays pure JSON)",
+    )
 
 
 async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -32,6 +127,7 @@ async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
 async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     # Dry-run is ALWAYS the default; only an explicit --live flag disables it.
     dry_run = not bool(args.live)
+    hud = bool(args.hud)
     task = args.task or args.task_opt
     if not task:
         return 2, {"ok": False, "error": "missing task (pass positional or --task)"}
@@ -43,15 +139,17 @@ async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         args.jsonl, config=args.config, task_id=args.task_id or "cli",
         trial=args.trial, dry_run=dry_run,
     )
-    bridge: Any = (
-        await MockBridgeClient(dry_run=dry_run).start() if args.mock_bridge
-        else await BridgeClient(dry_run=dry_run).start()
-    )
+    if args.mock_bridge:
+        bridge: Any = await MockBridgeClient(dry_run=dry_run).start()
+    else:
+        b_kw = _supported_kwargs(BridgeClient.__init__, {"dry_run": dry_run, "hud": hud})
+        bridge = await BridgeClient(**b_kw).start()
     try:
         orch = Orchestrator(
             planner=planner, bridge=bridge, telemetry=telemetry, dry_run=dry_run,
             allow_apps=args.allow_app, max_epochs=args.max_epochs, fanout=args.fanout,
             task_id=args.task_id or "cli", config=args.config, trial=args.trial,
+            on_event=_make_ticker(args), hud=hud,
         )
         result = await orch.run(task)
     finally:
@@ -85,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--config", default="cli")
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--trial", type=int, default=0)
+    _add_optics_flags(p_run)
+
     p_bench = sub.add_parser("bench", help="Run the benchmark suite against FixtureApp")
     p_bench.add_argument("--suite", choices=("a", "b", "all"), default="b")
     p_bench.add_argument("--tasks", default=None,
@@ -112,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--out-dir", default=None, help="JSONL output directory")
     p_bench.add_argument("--report", action="store_true", default=False,
                          help="Also regenerate BENCHMARKS.md")
+    _add_optics_flags(p_bench)
+
     p_sweep = sub.add_parser(
         "sweep", help="Benchmark sweep: SPECS.md config rows + report + SVG charts")
     p_sweep.add_argument("--live", action="store_true", default=False,
@@ -129,6 +231,24 @@ def main(argv: list[str] | None = None) -> int:
     p_sweep.add_argument("--report-out", default=None, help="Output Markdown report path")
     p_sweep.add_argument("--charts-dir", default=None, help="Output SVG charts directory")
     p_sweep.add_argument("--seed", type=int, default=7)
+    _add_optics_flags(p_sweep)
+
+    p_real = sub.add_parser(
+        "real-bench", help="Run Suite C real native macOS app benchmarks (R1-R6)")
+    p_real.add_argument("--tasks", default=None,
+                        help="Comma-separated Suite C task filter (R1,R2,R3,R4,R5,R6)")
+    p_real.add_argument("--trials", type=int, default=1)
+    p_real.add_argument("--dry-run", action="store_true", default=False,
+                        help="Dry-run via mock bridge (default)")
+    p_real.add_argument("--live", action="store_true", default=False,
+                        help="Live macOS app execution via native bridge")
+    p_real.add_argument("--model", default="ultrafast")
+    p_real.add_argument("--fanout", choices=("auto", "1", "3"), default="auto")
+    p_real.add_argument("--vision-mode", choices=VISION_MODES, default=None)
+    p_real.add_argument("--config", default="real-apps-ultrafast")
+    p_real.add_argument("--out-dir", default=None, help="JSONL output directory")
+    _add_optics_flags(p_real)
+
     args = parser.parse_args(argv)
 
     if args.command == "doctor":
@@ -145,6 +265,10 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if args.command == "sweep":
         code, result = asyncio.run(_run_sweep(args))
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return code
+    if args.command == "real-bench":
+        code, result = asyncio.run(_run_real_bench(args))
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return code
     print(json.dumps({"ok": False, "error": f"{args.command} not implemented yet"}))
@@ -165,13 +289,16 @@ async def _run_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     config = args.config or (f"live-{args.model}" if live else
                              (f"simdisplay-{args.model}" if sim_display
                               else "dryrun-scripted"))
+    kw = _supported_kwargs(run_bench, {
+        "suite": args.suite, "tasks": tasks, "trials": args.trials, "config": config,
+        "dry_run": dry_run, "live": live, "sim_display": sim_display, "model": args.model,
+        "fanout": args.fanout, "wire_mode": args.wire_mode, "vision_mode": args.vision_mode,
+        "out_dir": Path(args.out_dir) if args.out_dir else None,
+        "port": args.port, "seed": args.seed, "report": args.report,
+        "hud": bool(args.hud), "on_event": _make_ticker(args),
+    })
     try:
-        result = await run_bench(
-            suite=args.suite, tasks=tasks, trials=args.trials, config=config,
-            dry_run=dry_run, live=live, sim_display=sim_display, model=args.model,
-            fanout=args.fanout, wire_mode=args.wire_mode, vision_mode=args.vision_mode,
-            out_dir=Path(args.out_dir) if args.out_dir else None,
-            port=args.port, seed=args.seed, report=args.report)
+        result = await run_bench(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any bench failure as JSON
         return 1, {"ok": False, "error": str(exc)}
     return 0, {"ok": True, "dry_run": dry_run, **result}
@@ -195,15 +322,17 @@ async def _run_sweep(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             live, fallback = False, (
                 f"doctor_not_ok: screen_recording_ok={info.get('screen_recording_ok')} "
                 f"accessibility_ok={info.get('accessibility_ok')}")
+    kw = _supported_kwargs(run_sweep, {
+        "suite_a_trials": args.suite_a_trials, "suite_b_trials": args.suite_b_trials,
+        "live": live, "include_kimi": bool(args.include_kimi),
+        "extensive": bool(args.extensive),
+        "out_dir": Path(args.out_dir) if args.out_dir else None,
+        "report_out": Path(args.report_out) if args.report_out else None,
+        "charts_dir": Path(args.charts_dir) if args.charts_dir else None,
+        "seed": args.seed, "hud": bool(args.hud), "on_event": _make_ticker(args),
+    })
     try:
-        result = await run_sweep(
-            suite_a_trials=args.suite_a_trials, suite_b_trials=args.suite_b_trials,
-            live=live, include_kimi=bool(args.include_kimi),
-            extensive=bool(args.extensive),
-            out_dir=Path(args.out_dir) if args.out_dir else None,
-            report_out=Path(args.report_out) if args.report_out else None,
-            charts_dir=Path(args.charts_dir) if args.charts_dir else None,
-            seed=args.seed)
+        result = await run_sweep(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any sweep failure as JSON
         return 1, {"ok": False, "error": str(exc)}
     out: dict[str, Any] = {"ok": True, "live": live,
@@ -212,6 +341,29 @@ async def _run_sweep(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if fallback:
         out["fallback_reason"] = fallback
     return 0, {**out, **{k: v for k, v in result.items() if k != "markdown"}}
+
+
+async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    from bench.real_apps import run_real_bench
+
+    # Dry-run is ALWAYS the default; only an explicit --live flag disables it.
+    live = bool(args.live)
+    dry_run = not live
+    if live and not os.environ.get("FIREWORKS_API_KEY"):
+        return 2, {"ok": False, "error": "FIREWORKS_API_KEY is not set (--live needs it)"}
+    tasks = [t.strip().upper() for t in (args.tasks or "").split(",") if t.strip()] or None
+    kw = _supported_kwargs(run_real_bench, {
+        "tasks": tasks, "trials": args.trials, "config": args.config,
+        "dry_run": dry_run, "live": live, "model": args.model, "fanout": args.fanout,
+        "vision_mode": args.vision_mode, "hud": bool(args.hud),
+        "on_event": _make_ticker(args),
+        "out_dir": Path(args.out_dir) if args.out_dir else None,
+    })
+    try:
+        result = await run_real_bench(**kw)
+    except Exception as exc:  # noqa: BLE001 - surface any real-bench failure as JSON
+        return 1, {"ok": False, "error": str(exc)}
+    return 0, {"ok": True, "dry_run": dry_run, **result}
 
 
 if __name__ == "__main__":

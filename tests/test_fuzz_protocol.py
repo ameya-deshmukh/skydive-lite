@@ -1541,3 +1541,282 @@ def test_orchestrator_snapshot_error_formatting_never_blank(
     asyncio.run(_run())
 
 
+def test_orchestrator_on_event_and_hud_dispatch_fastpath_and_planner() -> None:
+    """Orchestrator emits six-clock events and forwards hud/hud_label when hud=True."""
+    exec_calls: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+
+    class _HudSpyBridge(MockBridgeClient):
+        async def exec_action(
+            self, action: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            exec_calls.append({"action": action, **kwargs})
+            return await super().exec_action(
+                action,
+                allow_apps=kwargs.get("allow_apps"),
+                dry_run=kwargs.get("dry_run"),
+            )
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=(
+                _sse_chunk("CLICK_AX 1\n")
+                + _sse_chunk('DONE "saved"\n')
+                + b"data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def _run() -> None:
+        planner, client = _make_mock_planner(handler)
+        try:
+            async with _HudSpyBridge(dry_run=True) as bridge:
+                bridge.inject_frame(
+                    seq=1,
+                    ax=[{"id": 1, "role": "AXButton", "title": "Save", "box": [0, 0, 10, 10]}],
+                )
+                # 1. Fastpath event + HUD label
+                orch = Orchestrator(
+                    planner=planner, bridge=bridge, dry_run=True,
+                    on_event=events.append, hud=True,
+                )
+                fp_res = await orch.run("scroll down")
+                assert fp_res.status == "done"
+                assert events[-1]["event"] == "fastpath"
+                assert events[-1]["op"] == "SCROLL"
+                assert exec_calls[-1]["hud"] is True
+                assert exec_calls[-1]["hud_label"] == "DRY-RUN · SCROLL"
+
+                # 2. Planner action + DONE events with six-clock timings
+                events.clear()
+                exec_calls.clear()
+                res = await orch.run("Click Save")
+                assert res.status == "done"
+                assert [e["event"] for e in events] == ["action", "action"]
+                assert events[0]["op"] == "CLICK_AX"
+                assert "t2_obs_ms" in events[0] and "t5_action_ms" in events[0]
+                assert "cost_usd" in events[0] and events[0]["fanout_k"] == 1
+                assert events[0]["vision_used"] is False
+                assert exec_calls[0]["hud"] is True
+                assert exec_calls[0]["hud_label"] == "DRY-RUN · CLICK_AX #1"
+
+                # 3. Failing on_event callback must never crash orchestrator
+                def _bad_cb(_ev: dict[str, Any]) -> None:
+                    raise RuntimeError("ticker boom")
+
+                orch_safe = Orchestrator(
+                    planner=planner, bridge=bridge, dry_run=True, on_event=_bad_cb
+                )
+                assert (await orch_safe.run("scroll up")).status == "done"
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_hud_banner_on_safety_block_and_esc_esc_halt() -> None:
+    """HUD banners fire with style='block' on Tier-1 safety blocks and 'halt' on Esc-Esc."""
+    banners: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+
+    class _BannerBridge(MockBridgeClient):
+        async def hud_banner(
+            self, text: str, style: str = "info", duration_ms: int = 900
+        ) -> None:
+            banners.append({"text": text, "style": style, "duration_ms": duration_ms})
+
+    def delete_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_sse_chunk("CLICK_AX 1\n") + b"data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    def halt_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_GatedSSEStream(first=[], gate=asyncio.Event(), rest=[]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def _run() -> None:
+        # 1. Tier-1 destructive safety block
+        p1, c1 = _make_mock_planner(delete_handler)
+        try:
+            async with _BannerBridge(dry_run=True) as bridge:
+                bridge.inject_frame(
+                    seq=1,
+                    ax=[
+                        {
+                            "id": 1,
+                            "role": "AXButton",
+                            "title": "Delete Permanently",
+                            "box": [0, 0, 10, 10],
+                        }
+                    ],
+                )
+                orch = Orchestrator(
+                    planner=p1, bridge=bridge, dry_run=True,
+                    on_event=events.append, hud=True,
+                )
+                res = await orch.run("Delete tax_2025.txt")
+                assert res.status == "confirm_required"
+                assert events[-1]["event"] == "safety"
+                assert banners[-1]["style"] == "block"
+                assert "TIER-1" in banners[-1]["text"]
+
+                # 2. Fastpath stop emits halt event + halt banner
+                stop_res = await orch.run("stop")
+                assert stop_res.status == "halted"
+                assert events[-1]["event"] == "halt"
+                assert banners[-1]["style"] == "halt"
+        finally:
+            await c1.aclose()
+
+        # 3. Mid-stream Esc-Esc halt emits halt event + halt banner
+        p2, c2 = _make_mock_planner(halt_handler)
+        try:
+            async with _BannerBridge(dry_run=True) as bridge:
+                bridge.inject_frame(seq=1, ax=[])
+                events.clear()
+                banners.clear()
+                orch = Orchestrator(
+                    planner=p2, bridge=bridge, dry_run=True,
+                    on_event=events.append, hud=True,
+                )
+                task = asyncio.create_task(orch.run("Wait"))
+                await asyncio.sleep(0.02)
+                bridge.inject_halt("esc_esc")
+                res = await asyncio.wait_for(task, timeout=2.0)
+                assert res.status == "halted"
+                assert events[-1] == {
+                    "event": "halt", "reason": "esc_esc", "gen_id": 1, "dry_run": True
+                }
+                assert banners[-1]["style"] == "halt"
+                assert "esc_esc" in banners[-1]["text"]
+        finally:
+            await c2.aclose()
+
+    asyncio.run(_run())
+
+
+def test_cli_ansi_ticker_formatting_no_color_and_pure_json_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ANSI ticker formats all events, honors NO_COLOR, and keeps stdout pure JSON."""
+    from skydive_lite import cli
+
+    ev_action = {
+        "event": "action",
+        "action": "CLICK_AX 4",
+        "t2_obs_ms": 11.4,
+        "t3_net_ms": 42.1,
+        "t4_ttft_ms": 310.7,
+        "t5_action_ms": 8.2,
+        "cost_usd": 0.00042,
+        "fanout_k": 3,
+        "vision_used": True,
+        "dry_run": False,
+    }
+    colored = cli.format_ansi_ticker(ev_action, color=True)
+    assert "\x1b[" in colored
+    assert "[LIVE]" in colored and "CLICK_AX 4" in colored
+    assert "K=3" in colored and "VLM" in colored and "$0.00042" in colored
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    plain = cli.format_ansi_ticker(ev_action)
+    assert "\x1b" not in plain
+    assert "[LIVE]" in plain and "ttft=311ms" in plain
+
+    safety_line = cli.format_ansi_ticker(
+        {"event": "safety", "tier": 1, "verdict": "block",
+         "action": "CLICK_AX 9", "reason": "destructive_label"},
+        color=False,
+    )
+    assert "[TIER-1 BLOCK]" in safety_line and "destructive_label" in safety_line
+
+    halt_line = cli.format_ansi_ticker({"event": "halt", "reason": "esc_esc"}, color=False)
+    assert halt_line == "[HALT] esc_esc"
+
+    # End-to-end CLI run: --pretty writes ticker ONLY to stderr; stdout stays valid JSON
+    rc = cli.main(["run", "scroll down", "--mock-bridge", "--pretty"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True and payload["dry_run"] is True
+    assert "[FASTPATH]" in captured.err and "SCROLL" in captured.err
+    assert "\x1b" not in captured.out
+
+    # --no-pretty suppresses stderr ticker completely
+    rc2 = cli.main(["run", "scroll down", "--mock-bridge", "--no-pretty"])
+    captured2 = capsys.readouterr()
+    assert rc2 == 0
+    assert json.loads(captured2.out)["ok"] is True
+    assert captured2.err == ""
+
+
+def test_cli_real_bench_subcommand_flags_and_dry_run_default(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """real-bench subcommand forwards all flags, defaults to dry_run, and prints pure JSON."""
+    import sys
+    import types
+
+    from skydive_lite import cli
+
+    captured_calls: list[dict[str, Any]] = []
+
+    async def fake_run_real_bench(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(kwargs)
+        if callable(kwargs.get("on_event")):
+            kwargs["on_event"]({"event": "fastpath", "action": "FOCUS Safari", "dry_run": True})
+        return {"tasks": kwargs.get("tasks") or ["R1"], "passed": 1}
+
+    fake_mod = types.ModuleType("bench.real_apps")
+    fake_mod.run_real_bench = fake_run_real_bench  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "bench.real_apps", fake_mod)
+
+    rc = cli.main(
+        [
+            "real-bench",
+            "--tasks",
+            "R1,R6",
+            "--trials",
+            "2",
+            "--hud",
+            "--pretty",
+            "--model",
+            "ultrafast",
+            "--fanout",
+            "3",
+            "--vision-mode",
+            "adaptive_ax_vlm",
+            "--config",
+            "suite-c",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 0
+    data = json.loads(out.out)
+    assert data["ok"] is True and data["dry_run"] is True
+    assert "[FASTPATH]" in out.err
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert call["tasks"] == ["R1", "R6"]
+    assert call["trials"] == 2
+    assert call["dry_run"] is True and call["live"] is False
+    assert call["hud"] is True
+    assert call["fanout"] == "3"
+    assert call["vision_mode"] == "adaptive_ax_vlm"
+    assert callable(call["on_event"])
+
+    # --live without FIREWORKS_API_KEY fails cleanly with exit code 2
+    monkeypatch.delenv("FIREWORKS_API_KEY", raising=False)
+    rc_live = cli.main(["real-bench", "--live", "--no-pretty"])
+    out_live = capsys.readouterr()
+    assert rc_live == 2
+    assert json.loads(out_live.out)["ok"] is False
+
+
+
