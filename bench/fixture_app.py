@@ -147,6 +147,7 @@ class FixtureState:
 
     def __init__(self, task: str = "T1", seed: int = 7) -> None:
         self.lock = threading.RLock()
+        self._flash_cond = threading.Condition(self.lock)
         self.seed = seed
         self.reset(task)
 
@@ -497,6 +498,14 @@ class FixtureState:
 
     def _flash(self) -> None:
         self.flashed, self.flash_ts_ns, self.seq = True, time.time_ns(), self.seq + 1
+        self._flash_cond.notify_all()
+
+    def wait_for_flash(self, timeout: float = 10.0) -> dict[str, Any]:
+        """Block until ``flashed`` becomes True (or ``timeout`` expires) and return state."""
+        with self._flash_cond:
+            if not self.flashed:
+                self._flash_cond.wait_for(lambda: self.flashed, timeout=max(0.05, timeout))
+            return self.state()
 
     def flash_now(self) -> None:
         """GUI mode: the real jitter timer calls this on the main thread."""
@@ -591,6 +600,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "task": fx.task, "mode": "fixture"})
         elif route == "/state":
             self._send(200, fx.state())
+        elif route == "/wait-flash":
+            timeout_s = 10.0
+            if "?" in self.path:
+                for part in self.path.split("?", 1)[1].split("&"):
+                    if part.startswith("timeout="):
+                        try:
+                            timeout_s = max(0.05, min(30.0, float(part.split("=", 1)[1])))
+                        except ValueError:
+                            pass
+            self._send(200, fx.wait_for_flash(timeout=timeout_s))
         elif route == "/frame":
             self._send(200, fx.frame())
         elif route == "/assert":

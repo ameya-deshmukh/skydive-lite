@@ -369,7 +369,7 @@ def export_dataset(
             task, frame, clean_ax, forbidden, ax_red = _reconstruct_context(rec, action, catalog)
             redacted_count += ax_red
             step_hist = list(rec["history"]) if isinstance(rec.get("history"), list) else history
-            candidates = _interactive_elements(clean_ax)
+            candidates = _interactive_elements(clean_ax, task=task, history=step_hist)
             prompt, mapping = _build_choice_prompt(task, frame, candidates, step_hist)
 
             is_secure = (
@@ -378,7 +378,11 @@ def export_dataset(
                 or frame.get("focused_role") == "AXSecureTextField"
                 or any(el.get("role") == "AXSecureTextField" for el in clean_ax)
             )
-            is_canvas = task_id in CANVAS_TASKS or action.op == "CLICK_XY" or not candidates
+            is_canvas = (
+                task_id in CANVAS_TASKS
+                or action.op == "CLICK_XY"
+                or (action.op in ("CLICK_AX", "DBLCLICK_AX") and not candidates)
+            )
             is_dup = task_id in AMBIGUOUS_TASKS or (
                 action.op in ("CLICK_AX", "DBLCLICK_AX")
                 and _has_duplicate_label(candidates, action.id)

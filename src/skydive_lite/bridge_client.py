@@ -188,7 +188,7 @@ class BridgeClient(_EventBus):
         self.socket_path = Path(socket_path) if socket_path is not None else None
         self.dry_run, self.start_timeout = dry_run, start_timeout
         self.hud = bool(hud)
-        self.events: list[dict[str, Any]] = []
+        self.events: deque[dict[str, Any]] = deque(maxlen=250)
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -437,9 +437,17 @@ class BridgeClient(_EventBus):
                 await asyncio.sleep(0)
                 preserved.extend(self._drain_stale_frames())
                 remaining = max(0.05, deadline - time.monotonic())
+                cid = uuid.uuid4().hex[:12]
                 resp = await self.request(
-                    {"type": "snapshot"},
-                    lambda e: e.get("type") in ("frame", "error"),
+                    {"type": "snapshot", "cmd_id": cid},
+                    lambda e, c=cid: (
+                        e.get("type") == "error"
+                        or (
+                            e.get("type") == "frame"
+                            and not e.get("background")
+                            and e.get("cmd_id") in (None, c)
+                        )
+                    ),
                     timeout=remaining,
                 )
                 if (resp.get("type") == "error" and resp.get("code") == "capture_not_ready"
@@ -463,9 +471,17 @@ class BridgeClient(_EventBus):
             await asyncio.sleep(0)
             preserved.extend(self._drain_stale_frames())
             remaining = max(0.05, deadline - time.monotonic())
+            cid = uuid.uuid4().hex[:12]
             resp = await self.request(
-                {"type": "ax_snapshot"},
-                lambda e: e.get("type") in ("frame", "error"),
+                {"type": "ax_snapshot", "cmd_id": cid},
+                lambda e, c=cid: (
+                    e.get("type") == "error"
+                    or (
+                        e.get("type") == "frame"
+                        and not e.get("background")
+                        and e.get("cmd_id") in (None, c)
+                    )
+                ),
                 timeout=remaining,
             )
         finally:
@@ -484,6 +500,8 @@ class BridgeClient(_EventBus):
         timeout: float = 5.0,
         hud: bool | None = None,
         hud_label: str | None = None,
+        hud_style: str | None = None,
+        hud_duration_ms: int | None = None,
     ) -> dict[str, Any]:
         cid = cmd_id or uuid.uuid4().hex[:12]
         cmd: dict[str, Any] = {
@@ -498,6 +516,10 @@ class BridgeClient(_EventBus):
             cmd["hud"] = True
         if hud_label is not None:
             cmd["hud_label"] = hud_label
+        if hud_style is not None:
+            cmd["hud_style"] = hud_style
+        if hud_duration_ms is not None:
+            cmd["hud_duration_ms"] = int(hud_duration_ms)
         return await self.request(
             cmd,
             lambda e: e.get("type") == "ack" and e.get("cmd_id") == cid,

@@ -33,6 +33,7 @@ import importlib.util
 import math
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,7 +58,7 @@ DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/v1/chat/completions"
 DEFAULT_LOCAL_MODEL = "qwen2.5:0.5b"
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_MARGIN_THRESHOLD = 0.20
-MAX_CHOICE_CANDIDATES = 24
+MAX_CHOICE_CANDIDATES = 10
 SYSTEM1_SYSTEM_PROMPT = (
     "You are a single-token UI decision classifier. "
     "Reply with exactly one option token."
@@ -72,7 +73,7 @@ _VISUAL_TASK_RE = re.compile(
 )
 _STRICT_TYPING_RE = re.compile(
     r"(?i)\b(type|write|fill|compose|paste|compute|calculate|multiply|"
-    r"divide|subtract|rename|scroll)\b"
+    r"divide|subtract|rename|named|scroll)\b"
 )
 _KEYPRESS_ENTER_RE = re.compile(
     r"(?i)(?:\b(?:press|hit|tap)\s+(?:the\s+)?(?:return|enter)\b|"
@@ -420,22 +421,74 @@ def _has_ambiguous_duplicate_target(
     return False
 
 
+def _chosen_click_is_ambiguous_duplicate(
+    task: str,
+    chosen: Action,
+    candidates: list[dict[str, Any]],
+) -> bool:
+    """Post-scoring duplicate check: abstain only if the chosen CLICK_AX label is duplicated."""
+    if chosen.op not in ("CLICK_AX", "DBLCLICK_AX") or chosen.id is None:
+        return False
+    clean = _strip_done_suffix(task)
+    if _SPATIAL_DISAMBIG_RE.search(clean):
+        return False
+    target_role = ""
+    target_norm = ""
+    for el in candidates:
+        if el.get("id") == chosen.id:
+            target_role = str(el.get("role") or "")
+            if target_role == "AXTab":
+                return False
+            toks = _content_tokens(_ax_label(el))
+            target_norm = " ".join(toks)
+            break
+    if not target_norm:
+        return False
+    matches = 0
+    for el in candidates:
+        role = str(el.get("role") or "")
+        if role == "AXTab" or role != target_role:
+            continue
+        if " ".join(_content_tokens(_ax_label(el))) == target_norm:
+            matches += 1
+            if matches >= 2:
+                return True
+    return False
+
+
 def _discrete_action_candidates(
     task: str,
     frame: dict[str, Any] | None,
     candidates: list[dict[str, Any]] | None = None,
+    *,
+    history: list[str] | tuple[str, ...] = (),
 ) -> list[tuple[Action, str]]:
-    """Return task-signaled discrete non-typing ops safe for single-pass choice scoring."""
+    """Return turn-gated, task-signaled discrete non-typing ops safe for single-pass scoring."""
     secure = _is_secure_frame(frame, candidates)
     if secure:
         return []
     clean = _strip_done_suffix(task) or (task or "")
+    app_low = str((frame or {}).get("app") or "").strip().lower()
+    has_history = bool(history)
+    is_typing_task = _is_typing_or_unsupported_task(clean)
     out: list[tuple[Action, str]] = []
     for pattern, action, desc, forbid_when_secure in _DISCRETE_ACTION_SPECS:
         if forbid_when_secure and secure:
             continue
-        if pattern.search(clean):
-            out.append((action, desc))
+        if not pattern.search(clean):
+            continue
+        if action.op == "HOTKEY" and action.key == "cmd+s":
+            if not has_history and is_typing_task:
+                continue
+            if app_low in ("safari", "calculator", "system settings"):
+                continue
+        elif action.op == "HOTKEY" and action.key == "cmd+c":
+            if not has_history and is_typing_task:
+                continue
+        elif action.op == "PRESS" and action.key == "return":
+            if not has_history and is_typing_task:
+                continue
+        out.append((action, desc))
     return out
 
 
@@ -496,9 +549,10 @@ def _build_choice_prompt(
     app = str((frame or {}).get("app") or "unknown")
     modal = bool((frame or {}).get("modal_open", False))
     clean_task = _strip_done_suffix(task)
-    discrete_ops = _discrete_action_candidates(task, frame, candidates)
-    max_ax = max(0, len(_OPTION_LETTERS) - len(discrete_ops))
+    discrete_ops = _discrete_action_candidates(task, frame, candidates, history=history)
+    max_ax = max(0, min(MAX_CHOICE_CANDIDATES, len(_OPTION_LETTERS) - len(discrete_ops)))
     ax_candidates = candidates[:max_ax]
+    include_box = bool(_SPATIAL_DISAMBIG_RE.search(clean_task or ""))
 
     lines = [
         f"Task: {clean_task or task}",
@@ -515,7 +569,7 @@ def _build_choice_prompt(
         ax_id = int(el["id"])
         role = str(el.get("role") or "")
         label = _ax_label(el)[:60]
-        box = el.get("box") or el.get("bbox")
+        box = (el.get("box") or el.get("bbox")) if include_box else None
         box_s = f" {box}" if box else ""
         lines.append(f"{letter}: CLICK_AX {ax_id} ({role} {label!r}{box_s})")
         mapping[letter] = Action(op="CLICK_AX", id=ax_id)
@@ -645,7 +699,7 @@ class BaseSystem1Scorer:
                 return None, "escalate:multi_turn", None
         candidates = _interactive_elements(ax, task=task, history=history)
         discrete_ops = (
-            _discrete_action_candidates(task, frame, candidates)
+            _discrete_action_candidates(task, frame, candidates, history=history)
             if allow_discrete_ops
             else []
         )
@@ -671,8 +725,6 @@ class BaseSystem1Scorer:
                 )
                 if not eligible_step:
                     return None, "escalate:complex_or_typing_task", None
-        if candidates and _has_ambiguous_duplicate_target(task, candidates):
-            return None, "escalate:ambiguous_duplicate_target", None
         if not candidates:
             if allow_multi_turn and history:
                 return [], None, None
@@ -793,13 +845,16 @@ class LexicalSystem1Scorer(BaseSystem1Scorer):
 
         if top_key == "ESCALATE":
             return self._abstain(t0, "escalate:low_lexical_match", probs)
+        chosen = Action(op="CLICK_AX", id=id_map[top_key])
+        if _chosen_click_is_ambiguous_duplicate(task, chosen, candidates):
+            return self._abstain(t0, "escalate:ambiguous_duplicate_target", probs)
         if top_p < self.threshold:
             return self._abstain(t0, f"escalate:confidence={top_p:.2f}<{self.threshold:.2f}", probs)
         if margin < self.margin:
             return self._abstain(t0, f"escalate:ambiguous_margin={margin:.2f}", probs)
 
         return System1Decision(
-            action=Action(op="CLICK_AX", id=id_map[top_key]),
+            action=chosen,
             confidence=top_p,
             margin=margin,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -952,6 +1007,8 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         self._prefix_text: str = ""
         self._prefix_suffix: str = ""
         self._prefix_cache_snapshot: list[tuple[Any, ...]] | None = None
+        self._prefix_cache_live: list[Any] | None = None
+        self._mlx_lock = threading.Lock()
         self._option_token_cache: dict[tuple[int, str], int | None] = {}
 
     @property
@@ -1009,6 +1066,7 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         self.prefix_cached = False
         self.prefix_tokens = 0
         self._prefix_cache_snapshot = None
+        self._prefix_cache_live = None
         try:
             cache = self._make_prompt_cache()
             if not cache:
@@ -1033,6 +1091,12 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
                         to_eval.append(layer.values)
             self._eval_arrays(*to_eval)
             self._prefix_cache_snapshot = _snapshot_prompt_cache(cache)
+            trimmable = all(
+                callable(getattr(layer, "trim", None))
+                and (not callable(getattr(layer, "is_trimmable", None)) or layer.is_trimmable())
+                for layer in cache
+            )
+            self._prefix_cache_live = cache if trimmable else None
             self._prefix_text = prefix_text
             self._prefix_suffix = suffix_text
             self.prefix_tokens = len(prefix_ids)
@@ -1042,6 +1106,7 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
             self.prefix_cached = False
             self.prefix_tokens = 0
             self._prefix_cache_snapshot = None
+            self._prefix_cache_live = None
             return False
 
     def _clone_prefix_cache(self) -> list[Any] | None:
@@ -1060,18 +1125,74 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         self._option_token_cache[cache_key] = tid
         return tid
 
+    def _forward_last_logits(self, input_ids: Any, cache: Any = None) -> Any:
+        """Compute only the final token's vocab logits when the model exposes a backbone."""
+        model = self._mlx_model
+        backbone = getattr(model, "model", None)
+        if callable(backbone):
+            lm_head = getattr(model, "lm_head", None)
+            embed = getattr(backbone, "embed_tokens", None)
+            as_linear = getattr(embed, "as_linear", None)
+            if callable(lm_head) or callable(as_linear):
+                hidden = (
+                    backbone(input_ids, cache=cache) if cache is not None else backbone(input_ids)
+                )
+                last_h = hidden[:, -1:, :]
+                proj = lm_head(last_h) if callable(lm_head) else as_linear(last_h)
+                return proj[0, 0, :]
+        logits = model(input_ids, cache=cache) if cache is not None else model(input_ids)
+        return logits[0, -1, :]
+
+    def _extract_option_logits(self, last_logits: Any, options: list[str]) -> dict[str, float]:
+        mx = self._mx
+        pairs: list[tuple[str, int]] = []
+        for opt in options:
+            tid = self._option_token_id(opt)
+            if tid is not None:
+                pairs.append((opt, tid))
+        if not pairs:
+            return {}
+        try:
+            idx = mx.array([tid for _, tid in pairs])
+            selected = last_logits[idx]
+            self._eval_arrays(selected)
+            vals = selected.tolist()
+            if isinstance(vals, list) and len(vals) == len(pairs):
+                return {opt: float(val) for (opt, _), val in zip(pairs, vals, strict=True)}
+        except Exception:  # noqa: BLE001 - fallback for unit-test mocks without fancy indexing
+            pass
+        self._eval_arrays(last_logits)
+        return {opt: float(last_logits[tid].item()) for opt, tid in pairs}
+
     def _single_pass_probs(self, prompt: str, options: list[str]) -> dict[str, float]:
         self._ensure_loaded()
         mx = self._mx
         tok = self._tokenizer
-        logits: Any = None
-        if self.prefix_cached and self._prefix_cache_snapshot is not None:
-            delta_text = f"{prompt}{self._prefix_suffix}"
-            delta_ids = _encode_tokens(tok, delta_text, add_special_tokens=False)
-            if delta_ids:
-                cloned_cache = self._clone_prefix_cache()
-                logits = self._mlx_model(mx.array([delta_ids]), cache=cloned_cache)
-        if logits is None:
+        with self._mlx_lock:
+            if self.prefix_cached and (
+                self._prefix_cache_live is not None or self._prefix_cache_snapshot is not None
+            ):
+                delta_text = f"{prompt}{self._prefix_suffix}"
+                delta_ids = _encode_tokens(tok, delta_text, add_special_tokens=False)
+                if delta_ids:
+                    if self._prefix_cache_live is not None:
+                        cache = self._prefix_cache_live
+                        try:
+                            last_logits = self._forward_last_logits(
+                                mx.array([delta_ids]), cache=cache
+                            )
+                            option_logits = self._extract_option_logits(last_logits, options)
+                            return _softmax(option_logits, temperature=1.0)
+                        finally:
+                            for layer in cache:
+                                layer.trim(len(delta_ids))
+                    cloned_cache = self._clone_prefix_cache()
+                    last_logits = self._forward_last_logits(
+                        mx.array([delta_ids]), cache=cloned_cache
+                    )
+                    option_logits = self._extract_option_logits(last_logits, options)
+                    return _softmax(option_logits, temperature=1.0)
+
             formatted = _apply_chat_template(
                 tok,
                 [
@@ -1082,16 +1203,9 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
             if formatted is None:
                 formatted = prompt
             input_ids = mx.array([_encode_tokens(tok, formatted, add_special_tokens=True)])
-            logits = self._mlx_model(input_ids)
-
-        last_logits = logits[0, -1, :]
-        self._eval_arrays(last_logits)
-        option_logits: dict[str, float] = {}
-        for opt in options:
-            tid = self._option_token_id(opt)
-            if tid is not None:
-                option_logits[opt] = float(last_logits[tid].item())
-        return _softmax(option_logits, temperature=1.0)
+            last_logits = self._forward_last_logits(input_ids)
+            option_logits = self._extract_option_logits(last_logits, options)
+            return _softmax(option_logits, temperature=1.0)
 
     async def warmup(self) -> None:
         """Load MLX weights, prefill static KV prefix cache, and compile Metal shaders."""
@@ -1154,6 +1268,8 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         chosen = mapping.get(top_key)
         if chosen is None:
             return self._abstain(t0, "escalate:model_chose_escalate", probs)
+        if _chosen_click_is_ambiguous_duplicate(task, chosen, candidates):
+            return self._abstain(t0, "escalate:ambiguous_duplicate_target", probs)
         if top_p < self.threshold:
             return self._abstain(t0, f"escalate:confidence={top_p:.2f}<{self.threshold:.2f}", probs)
         if margin < self.margin:
@@ -1330,6 +1446,8 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
         chosen = mapping.get(top_key)
         if chosen is None:
             return self._abstain(t0, "escalate:model_chose_escalate", probs)
+        if _chosen_click_is_ambiguous_duplicate(task, chosen, candidates):
+            return self._abstain(t0, "escalate:ambiguous_duplicate_target", probs)
         if top_p < self.threshold:
             return self._abstain(t0, f"escalate:confidence={top_p:.2f}<{self.threshold:.2f}", probs)
         if margin < self.margin:

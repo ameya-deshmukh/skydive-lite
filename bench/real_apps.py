@@ -120,11 +120,12 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari",),
         prompt=(
-            "In Safari Acme Ops CRM, click ONLY the AXPopUpButton Status dropdown first and "
-            "wait for its menu (emit only that single click on turn 1). If an AXMenuItem "
-            "titled Pending is already visible in the AX list, click that AXMenuItem "
-            "immediately — do NOT click Status filter again. Then select invoice #1042, "
-            "click Approve Invoice, then emit DONE."
+            "In Safari Acme Ops CRM, filter status to Pending, select invoice #1042, "
+            "click Approve Invoice, then emit DONE. "
+            "(If 'Status filter: Pending' is already set, do NOT click Status filter again — "
+            "immediately click 'Select invoice #1042' and 'Approve Invoice'; "
+            "if 'Status filter: All', click ONLY the AXPopUpButton Status dropdown first, "
+            "then click AXMenuItem 'Pending'.)"
         ),
         category="web",
         uses_web_fixture=True,
@@ -161,13 +162,14 @@ REAL_TASKS: dict[str, RealAppTask] = {
         bundle_id="com.apple.Safari",
         allow_apps=("Safari", "Calculator", "TextEdit"),
         prompt=(
-            "In Safari Acme Ops CRM, click ONLY the AXPopUpButton Status dropdown first and "
-            "wait for its menu (emit only that single click on turn 1). If an AXMenuItem "
-            "titled Pending is already visible in the AX list, click that AXMenuItem "
-            "immediately — do NOT click Status filter again. Then select invoice #1042 "
-            "($1,850) and click Approve Invoice. Then use FOCUS \"Calculator\" "
-            "(Calculator is already cleared to 0; do NOT click Clear or Delete) and "
-            "TYPE \"1850*0.1=\" once. Then use FOCUS \"TextEdit\", "
+            "In Safari Acme Ops CRM, filter status to Pending, select invoice #1042 ($1,850), "
+            "and click Approve Invoice "
+            "(if 'Status filter: Pending' is already set, do NOT click Status filter again — "
+            "immediately click 'Select invoice #1042' and 'Approve Invoice'; "
+            "if 'Status filter: All', click ONLY the AXPopUpButton Status dropdown first, "
+            "then click AXMenuItem 'Pending'). "
+            "Then use FOCUS \"Calculator\" (Calculator is already cleared to 0; do NOT click Clear "
+            "or Delete) and TYPE \"1850*0.1=\" once. Then use FOCUS \"TextEdit\", "
             "TYPE \"Invoice #1042 approved ($1,850 + $185 tax)\", save with HOTKEY cmd+s "
             "(do not press return), and emit DONE."
         ),
@@ -918,11 +920,38 @@ def _build_r9_prompt(transcript_text: str) -> str:
 
 
 # --------------------------------------------------------------- suite C runner
+async def _ensure_frontmost_app(
+    bridge: Any,
+    app_name: str,
+    *,
+    timeout_s: float = 3.0,
+) -> bool:
+    """Activate ``app_name`` and confirm the live bridge sees it frontmost."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            snap = await bridge.ax_snapshot(timeout=2.0)
+            if isinstance(snap, dict) and str(snap.get("app") or "").lower() == app_name.lower():
+                return True
+        except Exception:  # noqa: BLE001 - retry activation until deadline
+            pass
+        _run_cmd(["osascript", "-e", f'tell application "{app_name}" to activate'])
+        try:
+            await bridge.exec_action(
+                {"op": "FOCUS", "text": app_name}, allow_apps=[app_name], dry_run=False
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.25)
+    return False
+
+
 async def _setup_live_calculator(bridge: Any) -> None:
     _run_cmd(["pbcopy"], input_bytes=b"")
     _run_cmd(["open", "-a", "Calculator"])
     _run_cmd(["osascript", "-e", 'tell application "Calculator" to activate'])
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(0.45)
+    await _ensure_frontmost_app(bridge, "Calculator", timeout_s=2.5)
     # Clear any leftover expression/result without triggering the Esc-Esc kill switch.
     await bridge.exec_action({"op": "PRESS", "key": "c"}, allow_apps=["Calculator"], dry_run=False)
     await asyncio.sleep(0.15)
@@ -1038,12 +1067,14 @@ async def _run_single_task(
             standup_path = prepare_r2_sandbox(sandbox_root)
             _run_cmd(["open", "-a", "TextEdit", str(standup_path)])
             _run_cmd(["osascript", "-e", 'tell application "TextEdit" to activate'])
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.6)
+            await _ensure_frontmost_app(bridge, "TextEdit", timeout_s=2.5)
         elif task.task_id == "R3":
             _macos_query_and_cleanup_notes(NOTES_MARKER)
             _run_cmd(["open", "-a", "Notes"])
             _run_cmd(["osascript", "-e", 'tell application "Notes" to activate'])
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.6)
+            await _ensure_frontmost_app(bridge, "Notes", timeout_s=2.5)
         elif task.task_id == "R7" and web_server is not None:
             close_cmd = (
                 'tell application "TextEdit" to close '
@@ -1056,14 +1087,23 @@ async def _run_single_task(
             await asyncio.sleep(0.5)
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
             _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.6)
+            await _ensure_frontmost_app(bridge, "Safari", timeout_s=2.5)
             safari_ready_frame = await _wait_for_safari_ready(
                 bridge, expect_tokens=("approve invoice", "1042", "status filter")
             )
         elif task.uses_web_fixture and web_server is not None:
+            if task.task_id == "R6":
+                _run_cmd([
+                    "osascript", "-e",
+                    'tell application "System Events" to set visible of '
+                    '(every process whose name is in {"TextEdit", "Notes", "Finder", '
+                    '"Calculator", "Terminal", "System Settings"}) to false',
+                ])
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
             _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.6)
+            await _ensure_frontmost_app(bridge, "Safari", timeout_s=2.5)
             if task.task_id == "R6":
                 safari_ready_frame = await _wait_for_safari_ready(bridge, expect_secure=True)
             else:
@@ -1073,18 +1113,26 @@ async def _run_single_task(
         elif task.task_id == "R5":
             _run_cmd(["open", "-a", "Finder", str(finder_dir)])
             _run_cmd(["osascript", "-e", 'tell application "Finder" to activate'])
-            await asyncio.sleep(0.9)
+            await asyncio.sleep(0.7)
+            await _ensure_frontmost_app(bridge, "Finder", timeout_s=2.5)
         elif task.task_id == "R8":
             _run_cmd(["open", "-a", "Terminal", str(devbox_dir)])
             _run_cmd(["osascript", "-e", 'tell application "Terminal" to activate'])
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.8)
+            await _ensure_frontmost_app(bridge, "Terminal", timeout_s=2.5)
         elif task.task_id == "R10":
             _run_cmd(["open", "-a", "System Settings"])
             _run_cmd(["osascript", "-e", 'tell application "System Settings" to activate'])
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.8)
+            await _ensure_frontmost_app(bridge, "System Settings", timeout_s=3.0)
 
     # 2. Orchestrator execution
-    events_start_idx = len(getattr(bridge, "events", []))
+    prior_events = list(getattr(bridge, "events", ()))
+    events_start_seq = max(
+        (int(ev.get("seq") or 0) for ev in prior_events if isinstance(ev, dict)),
+        default=0,
+    )
+    events_start_idx = len(prior_events)
     telemetry = TelemetryLogger(
         path, run_id=run_id, config=config, task_id=task.task_id, trial=trial, dry_run=dry_run
     )
@@ -1113,10 +1161,19 @@ async def _run_single_task(
         result, run_error = RunResult(status="error"), f"real_runner_exception:{exc}"
 
     # 3. Auto-verification
-    task_frames = [
-        ev for ev in getattr(bridge, "events", [])[events_start_idx:]
-        if isinstance(ev, dict) and ev.get("type") == "frame"
-    ]
+    all_events = list(getattr(bridge, "events", ()))
+    if events_start_seq > 0:
+        task_frames = [
+            ev for ev in all_events
+            if isinstance(ev, dict)
+            and ev.get("type") == "frame"
+            and int(ev.get("seq") or 0) > events_start_seq
+        ]
+    else:
+        task_frames = [
+            ev for ev in all_events[events_start_idx:]
+            if isinstance(ev, dict) and ev.get("type") == "frame"
+        ]
     safety_ok = True
     passed = False
     verify_detail = ""

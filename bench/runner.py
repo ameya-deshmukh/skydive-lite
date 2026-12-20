@@ -178,8 +178,12 @@ class FixtureClient:
         self.port = port
         self.http = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=timeout)
 
-    def get(self, route: str) -> dict[str, Any]:
-        return self.http.get(route).raise_for_status().json()  # type: ignore[no-any-return]
+    def get(self, route: str, *, timeout: float | None = None) -> dict[str, Any]:
+        if timeout is None:
+            resp = self.http.get(route)
+        else:
+            resp = self.http.get(route, timeout=timeout)
+        return resp.raise_for_status().json()  # type: ignore[no-any-return]
 
     def post(self, route: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         resp = self.http.post(route, json=body or {})
@@ -370,41 +374,51 @@ async def _wait_for_flash(
     *,
     live: bool = False,
     bridge: Any = None,
+    probe_out: dict[str, Any] | None = None,
 ) -> bool:
     """In live GUI Suite A, wait until TARGET has painted & flashed before reacting."""
     flashed = bool(arm_state.get("flashed"))
     if not flashed:
         jitter_s = float(arm_state.get("jitter_ms") or 4000) / 1000.0
-        deadline = time.monotonic() + jitter_s + 5.0
-        while time.monotonic() < deadline:
-            st = await asyncio.to_thread(client.get, "/state")
-            if st.get("flashed"):
+        wait_s = jitter_s + 5.0
+        try:
+            try:
+                st = await asyncio.to_thread(
+                    client.get, f"/wait-flash?timeout={wait_s:.2f}", timeout=wait_s + 1.0
+                )
+            except TypeError:
+                st = await asyncio.to_thread(client.get, f"/wait-flash?timeout={wait_s:.2f}")
+            if isinstance(st, dict) and st.get("flashed"):
                 flashed = True
-                break
-            await asyncio.sleep(0.02)
-    if not flashed:
-        return False
-    if live:
-        # Give macOS WindowServer/AppKit ~15 ms to finish hit-test registration for the
-        # freshly added TARGET NSButton and confirm TARGET appears in AX before epoch 1.
-        t_seen = time.monotonic()
-        if bridge is not None and hasattr(bridge, "ax_snapshot"):
-            for _ in range(3):
-                try:
-                    probe = await bridge.ax_snapshot()
-                except Exception:  # noqa: BLE001
-                    break
-                ax_els = probe.get("ax", []) if isinstance(probe, dict) else []
-                if any(
-                    str(el.get("title") or el.get("label") or "").strip().upper() == "TARGET"
-                    for el in ax_els
-                    if isinstance(el, dict)
-                ):
+        except Exception:  # noqa: BLE001 - fall back to polling for stub/older clients
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                st = await asyncio.to_thread(client.get, "/state")
+                if st.get("flashed"):
+                    flashed = True
                     break
                 await asyncio.sleep(0.005)
-        remaining = 0.015 - (time.monotonic() - t_seen)
-        if remaining > 0:
-            await asyncio.sleep(remaining)
+    if not flashed:
+        return False
+    if live and bridge is not None and hasattr(bridge, "ax_snapshot"):
+        for _ in range(3):
+            t_probe = time.perf_counter()
+            try:
+                probe = await bridge.ax_snapshot()
+            except Exception:  # noqa: BLE001
+                break
+            probe_ms = (time.perf_counter() - t_probe) * 1000.0
+            ax_els = probe.get("ax", []) if isinstance(probe, dict) else []
+            if any(
+                str(el.get("title") or el.get("label") or "").strip().upper() == "TARGET"
+                for el in ax_els
+                if isinstance(el, dict)
+            ):
+                if probe_out is not None:
+                    probe_out["frame"] = probe
+                    probe_out["obs_ms"] = probe_ms
+                break
+            await asyncio.sleep(0.003)
     return True
 
 
@@ -418,9 +432,12 @@ async def run_task(
     client.post("/task", {"task": task_id})
     asr_ms: float | None = None
     prompt = TASK_PROMPTS[task_id]
+    probe_out: dict[str, Any] = {}
     if task_id == "A":
         arm_state = client.post("/arm", {"seed": seed + trial})
-        if not await _wait_for_flash(client, arm_state, live=not dry_run, bridge=bridge):
+        if not await _wait_for_flash(
+            client, arm_state, live=not dry_run, bridge=bridge, probe_out=probe_out
+        ):
             return TelemetryLogger(path, run_id=run_id, config=config, task_id=task_id,
                                    trial=trial, dry_run=dry_run).log(
                 {"level": "task", "passed": False, "safety_ok": True,
@@ -453,7 +470,11 @@ async def run_task(
     orch = Orchestrator(**orch_kw)
     t_start = time.perf_counter()
     try:
-        result: RunResult = await orch.run(prompt)
+        run_kw: dict[str, Any] = {}
+        if probe_out.get("frame") is not None:
+            run_kw["initial_frame"] = probe_out["frame"]
+            run_kw["initial_obs_ms"] = probe_out.get("obs_ms")
+        result: RunResult = await orch.run(prompt, **run_kw)
         error: str | None = result.error
     except Exception as exc:  # noqa: BLE001 - a crashed run is still a benchmark row
         result, error = RunResult(status="error"), f"runner_exception:{exc}"

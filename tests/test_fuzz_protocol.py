@@ -1599,7 +1599,7 @@ def test_orchestrator_on_event_and_hud_dispatch_fastpath_and_planner() -> None:
                 assert "cost_usd" in events[0] and events[0]["fanout_k"] == 1
                 assert events[0]["vision_used"] is False
                 assert exec_calls[0]["hud"] is True
-                assert exec_calls[0]["hud_label"] == "DRY-RUN · CLICK_AX #1"
+                assert exec_calls[0]["hud_label"] == 'DRY-RUN · CLICK "Save"'
 
                 # 3. Failing on_event callback must never crash orchestrator
                 def _bad_cb(_ev: dict[str, Any]) -> None:

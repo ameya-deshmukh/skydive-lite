@@ -32,6 +32,7 @@ _ANSI = {
     "red": "\x1b[1;31m",
     "amber": "\x1b[1;33m",
     "blue": "\x1b[1;34m",
+    "violet": "\x1b[1;35m",
 }
 
 _MODEL_HELP = "ultrafast|standard|kimi|auto|adaptive|cost-first|<id>"
@@ -48,6 +49,14 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
         return "-" if val is None else f"{float(val):.0f}ms"
 
     kind = str(event.get("event") or "info")
+    if kind == "info":
+        msg = str(event.get("message") or "")
+        return f"{_c('blue', '[INFO]')} {msg}".rstrip()
+    if kind == "summary":
+        status = str(event.get("status") or "done").upper()
+        tone = "green" if status == "DONE" else ("amber" if "CONFIRM" in status else "red")
+        detail = str(event.get("detail") or "")
+        return f"{_c(tone, f'[{status}]')} {detail}".rstrip()
     if kind == "voice":
         text = str(event.get("transcript") or "")
         backend = str(event.get("backend") or "asr")
@@ -65,13 +74,16 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
         return f"{badge} {action}  {_c('dim', reason)}".rstrip()
 
     action = str(event.get("action") or event.get("op") or "")
+    target_title = str(event.get("target_title") or "").strip()
+    if target_title and action.startswith(("CLICK_AX ", "DBLCLICK_AX ")):
+        action = f'{action} ("{target_title}")'
     dry = bool(event.get("dry_run", True))
     if kind == "fastpath":
         badge = _c("cyan", "[FASTPATH]")
     elif kind == "system1":
         conf = event.get("system1_confidence")
         pct = f" {int(round(float(conf) * 100))}%" if isinstance(conf, (int, float)) else ""
-        badge = _c("cyan" if dry else "green", f"[SYS1{pct}]")
+        badge = _c("cyan" if dry else "violet", f"[SYS1{pct}]")
     elif dry:
         badge = _c("cyan", "[DRY-RUN]")
     else:
@@ -184,16 +196,24 @@ async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
 
 
 async def _execute_task(
-    args: argparse.Namespace, task: str, *, ticker: Callable[[dict[str, Any]], None] | None = None,
+    args: argparse.Namespace,
+    task: str,
+    *,
+    ticker: Callable[[dict[str, Any]], None] | None = None,
+    bridge: Any = None,
+    system1: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     # Dry-run is ALWAYS the default; only an explicit --live flag disables it.
     dry_run = not bool(args.live)
     hud = bool(args.hud)
     prune_ax = not bool(getattr(args, "no_prune_ax", False))
-    try:
-        system1 = _build_system1(args)
-    except Exception as exc:  # noqa: BLE001
-        return 2, {"ok": False, "error": str(exc)}
+    emit = ticker if ticker is not None else _make_ticker(args)
+    owns_system1 = system1 is None
+    if owns_system1:
+        try:
+            system1 = _build_system1(args)
+        except Exception as exc:  # noqa: BLE001
+            return 2, {"ok": False, "error": str(exc)}
     planner = Planner(
         api_key=os.environ.get("FIREWORKS_API_KEY"), wire_mode=args.wire_mode,
         vision_mode=args.vision_mode, model=args.model, prune_ax=prune_ax,
@@ -202,26 +222,45 @@ async def _execute_task(
         args.jsonl, config=args.config, task_id=args.task_id or "cli",
         trial=args.trial, dry_run=dry_run,
     )
-    if args.mock_bridge:
-        bridge: Any = await MockBridgeClient(dry_run=dry_run).start()
-    else:
-        b_kw = _supported_kwargs(BridgeClient.__init__, {"dry_run": dry_run, "hud": hud})
-        bridge = await BridgeClient(**b_kw).start()
+    owns_bridge = bridge is None
+    if owns_bridge:
+        if args.mock_bridge:
+            bridge = await MockBridgeClient(dry_run=dry_run).start()
+        else:
+            b_kw = _supported_kwargs(BridgeClient.__init__, {"dry_run": dry_run, "hud": hud})
+            bridge = await BridgeClient(**b_kw).start()
     try:
-        if system1 is not None and hasattr(system1, "warmup"):
+        if owns_system1 and system1 is not None and hasattr(system1, "warmup"):
+            if emit is not None:
+                emit({"event": "info", "message": f"Warming System-1 ({system1.backend})..."})
             await system1.warmup()
         orch = Orchestrator(
             planner=planner, bridge=bridge, telemetry=telemetry, dry_run=dry_run,
             allow_apps=args.allow_app, max_epochs=args.max_epochs, fanout=args.fanout,
             task_id=args.task_id or "cli", config=args.config, trial=args.trial,
-            on_event=ticker if ticker is not None else _make_ticker(args),
-            hud=hud, system1=system1,
+            on_event=emit, hud=hud, system1=system1,
         )
         result = await orch.run(task)
+        if emit is not None:
+            s1_hits = sum(1 for r in result.records if r.get("system1_used"))
+            total_cost = sum(float(r.get("cost_usd") or 0.0) for r in result.records)
+            emit({
+                "event": "summary",
+                "status": result.status,
+                "detail": (
+                    f"actions={len(result.actions_executed)} epochs={result.epochs} "
+                    f"sys1_hits={s1_hits} cost=${total_cost:.5f}"
+                ),
+            })
+        if hud and not args.mock_bridge and owns_bridge:
+            if result.status == "done" and hasattr(bridge, "hud_banner"):
+                await bridge.hud_banner("DONE", style="live", duration_ms=700)
+            await asyncio.sleep(0.45)
     finally:
-        await bridge.close()
+        if owns_bridge:
+            await bridge.close()
         await planner.aclose()
-        if system1 is not None:
+        if owns_system1 and system1 is not None:
             await system1.aclose()
     code = 0 if result.status == "done" else 1
     return code, {"ok": code == 0, "dry_run": dry_run, **result.to_dict()}
@@ -238,16 +277,49 @@ async def _run_voice(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     from . import asr
 
     dry_run = not bool(args.live)
+    hud = bool(args.hud)
     ticker = _make_ticker(args)
     tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    bridge: Any = None
+    system1: Any = None
     try:
+        try:
+            system1 = _build_system1(args)
+        except Exception as exc:  # noqa: BLE001
+            return 2, {"ok": False, "dry_run": dry_run, "error": str(exc)}
+
+        async def _warm_runtime() -> None:
+            nonlocal bridge
+            if args.mock_bridge:
+                bridge = await MockBridgeClient(dry_run=dry_run).start()
+            else:
+                b_kw = _supported_kwargs(BridgeClient.__init__, {"dry_run": dry_run, "hud": hud})
+                bridge = await BridgeClient(**b_kw).start()
+            if hud and not args.wav and hasattr(bridge, "hud_banner"):
+                await bridge.hud_banner(
+                    f"LISTENING ({args.seconds:g}s)...",
+                    style="info",
+                    duration_ms=int(max(1000, args.seconds * 1000)),
+                )
+            if system1 is not None and hasattr(system1, "warmup"):
+                await system1.warmup()
+
         if args.wav:
             wav_path = Path(args.wav)
+            await _warm_runtime()
         else:
             tmpdir = tempfile.TemporaryDirectory(prefix="skydive-voice-")
             wav_path = Path(tmpdir.name) / "mic.wav"
+            if ticker is not None:
+                ticker({
+                    "event": "info",
+                    "message": f"Listening on microphone for {args.seconds:g}s...",
+                })
             try:
-                asr.record_mic_wav(wav_path, seconds=args.seconds)
+                await asyncio.gather(
+                    asyncio.to_thread(asr.record_mic_wav, wav_path, args.seconds),
+                    _warm_runtime(),
+                )
             except (RuntimeError, ValueError) as exc:
                 return 2, {"ok": False, "dry_run": dry_run, "error": str(exc)}
         transcript = asr.transcribe_wav(wav_path, backend=args.backend)
@@ -257,19 +329,36 @@ async def _run_voice(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "error": transcript.error or "empty_transcript",
                 "transcript": transcript.to_dict(),
             }
+        if hud and bridge is not None and hasattr(bridge, "hud_banner"):
+            preview = transcript.text if len(transcript.text) <= 44 else transcript.text[:43] + "…"
+            await bridge.hud_banner(
+                f'VOICE ({transcript.latency_ms:.0f}ms): "{preview}"',
+                style="info",
+                duration_ms=1400,
+            )
         if ticker is not None:
             ticker({
                 "event": "voice", "transcript": transcript.text,
                 "t1_asr_ms": transcript.latency_ms, "backend": transcript.backend,
                 "dry_run": dry_run,
             })
-        code, payload = await _execute_task(args, transcript.text, ticker=ticker)
+        code, payload = await _execute_task(
+            args, transcript.text, ticker=ticker, bridge=bridge, system1=system1
+        )
+        if hud and not args.mock_bridge and bridge is not None:
+            if code == 0 and hasattr(bridge, "hud_banner"):
+                await bridge.hud_banner("DONE", style="live", duration_ms=700)
+            await asyncio.sleep(0.45)
         return code, {
             **payload,
             "t1_asr_ms": round(transcript.latency_ms, 2),
             "transcript": transcript.to_dict(),
         }
     finally:
+        if bridge is not None:
+            await bridge.close()
+        if system1 is not None:
+            await system1.aclose()
         if tmpdir is not None:
             tmpdir.cleanup()
 
@@ -307,8 +396,12 @@ def main(argv: list[str] | None = None) -> int:
     p_voice.add_argument("--wav", default=None, help="16 kHz WAV file (records mic if omitted)")
     p_voice.add_argument("--seconds", type=float, default=4.0,
                          help="Mic recording duration in seconds when --wav is omitted")
-    p_voice.add_argument("--backend", choices=("auto", "whisper_cpp", "stub"), default="auto",
-                         help="Local ASR backend")
+    p_voice.add_argument(
+        "--backend",
+        choices=("auto", "whisper_server", "parakeet_mlx", "whisper_cpp", "stub"),
+        default="auto",
+        help="Local ASR backend",
+    )
     p_voice.add_argument("--dry-run", action="store_true", default=False, help="Dry-run (default)")
     p_voice.add_argument("--live", action="store_true", default=False, help="Enable live OS input")
     p_voice.add_argument("--model", default="ultrafast", help=_MODEL_HELP)
@@ -394,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Disable query-aware AX tree compression")
     p_real.add_argument("--save-redaction-proof", default=None,
                         help="Write annotated R6 BGRA redaction proof PNG to this path")
-    p_real.add_argument("--config", default="real-apps-ultrafast")
+    p_real.add_argument("--config", default=None)
     p_real.add_argument("--out-dir", default=None, help="JSONL output directory")
     p_real.add_argument("--report", action="store_true", default=False,
                         help="Also regenerate BENCHMARKS.md")
@@ -533,8 +626,9 @@ async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]
     except Exception as exc:  # noqa: BLE001
         return 2, {"ok": False, "error": str(exc)}
     proof = Path(args.save_redaction_proof) if args.save_redaction_proof else None
+    config = args.config or (f"real-apps-{args.model}" if live else "real-apps-dryrun")
     kw = _supported_kwargs(run_real_bench, {
-        "tasks": tasks, "trials": args.trials, "config": args.config,
+        "tasks": tasks, "trials": args.trials, "config": config,
         "dry_run": dry_run, "live": live, "model": args.model, "fanout": args.fanout,
         "vision_mode": args.vision_mode, "hud": bool(args.hud),
         "prune_ax": not bool(getattr(args, "no_prune_ax", False)),

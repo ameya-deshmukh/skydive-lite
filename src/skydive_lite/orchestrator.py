@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -104,8 +105,46 @@ class Orchestrator:
             except Exception:  # noqa: BLE001 - HUD overlay is best-effort
                 pass
 
-    def _hud_label(self, action: Action) -> str:
-        mode = "DRY-RUN" if self.dry_run else "LIVE"
+    @staticmethod
+    def _ax_target_title(action: Action, frame: dict[str, Any] | None) -> str:
+        if action.op not in ("CLICK_AX", "DBLCLICK_AX") or action.id is None or not frame:
+            return ""
+        for el in frame.get("ax", []) or []:
+            if isinstance(el, dict) and el.get("id") == action.id:
+                lbl = str(
+                    el.get("title") or el.get("label") or el.get("description") or ""
+                ).strip()
+                if lbl:
+                    return lbl[:36]
+                break
+        return ""
+
+    def _hud_label(
+        self,
+        action: Action,
+        frame: dict[str, Any] | None = None,
+        *,
+        system1_conf: float | None = None,
+    ) -> str:
+        if system1_conf is not None:
+            pct = int(round(system1_conf * 100))
+            mode = f"SYS1 {pct}%"
+        else:
+            mode = "DRY-RUN" if self.dry_run else "LIVE"
+        if action.op in ("CLICK_AX", "DBLCLICK_AX"):
+            title = self._ax_target_title(action, frame)
+            if title:
+                verb = "DBLCLICK" if action.op == "DBLCLICK_AX" else "CLICK"
+                return f'{mode} · {verb} "{title}"'
+            suffix = f" #{action.id}" if action.id is not None else ""
+            return f"{mode} · {action.op}{suffix}"
+        if action.op == "TYPE" and action.text:
+            preview = action.text if len(action.text) <= 22 else action.text[:21] + "…"
+            return f'{mode} · TYPE "{preview}"'
+        if action.op in ("HOTKEY", "PRESS") and action.key:
+            return f"{mode} · {action.op} {action.key}"
+        if action.op == "FOCUS" and action.text:
+            return f"{mode} · FOCUS {action.text}"
         suffix = f" #{action.id}" if action.id is not None else ""
         return f"{mode} · {action.op}{suffix}"
 
@@ -215,17 +254,50 @@ class Orchestrator:
                         or (ev.get("app"), ev.get("bundle_id")) != base_app):
                     return ev
 
+    @staticmethod
+    def _compact_scrubbed_ax(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for el in (frame.get("ax") or [])[:40]:
+            if not isinstance(el, dict):
+                continue
+            role = str(el.get("role") or "")
+            item: dict[str, Any] = {"id": el.get("id"), "role": role}
+            title = str(el.get("title") or el.get("label") or el.get("description") or "").strip()
+            if role == "AXSecureTextField":
+                item["title"] = title or "Secure Field"
+            else:
+                if title:
+                    item["title"] = title[:80]
+                if el.get("box"):
+                    item["box"] = el["box"]
+                if el.get("expanded"):
+                    item["expanded"] = True
+            out.append(item)
+        return out
+
     def _record(
         self, action: Action | None, t0_trigger_ns: int, t2_obs_ms: float,
         frame: dict[str, Any], *, fanout_k: int = 1, fanout_mode: str | None = None,
     ) -> dict[str, Any]:
-        rec = {"t0_trigger_ns": t0_trigger_ns, "t2_obs_ms": round(t2_obs_ms, 2),
-               "tier": 0, "fanout_k": fanout_k, "grammar_mode": self.planner.wire_mode,
-               "gen_id": self.gen_id, "frame_seq": frame.get("seq"),
-               "action": action.to_line() if action is not None else None,
-               "op": action.op if action is not None else None}
+        rec: dict[str, Any] = {
+            "t0_trigger_ns": t0_trigger_ns, "t2_obs_ms": round(t2_obs_ms, 2),
+            "tier": 0, "fanout_k": fanout_k, "grammar_mode": self.planner.wire_mode,
+            "gen_id": self.gen_id, "frame_seq": frame.get("seq"),
+            "action": action.to_line() if action is not None else None,
+            "op": action.op if action is not None else None,
+        }
         if fanout_mode is not None:
             rec["fanout_mode"] = fanout_mode
+        if os.environ.get("SKYDIVE_DISTILL_LOG") == "1" and frame:
+            rec["app"] = frame.get("app") or ""
+            rec["bundle_id"] = frame.get("bundle_id") or ""
+            rec["modal_open"] = bool(frame.get("modal_open", False))
+            rec["redacted_count"] = int(frame.get("redacted_count") or 0)
+            rec["ax"] = self._compact_scrubbed_ax(frame)
+            if getattr(self, "_active_task", ""):
+                rec["task"] = self._active_task
+            if getattr(self, "_active_history", None) is not None:
+                rec["history"] = list(self._active_history[-4:])
         return rec
 
     def _flush(self, records: list[dict[str, Any]]) -> None:
@@ -258,6 +330,7 @@ class Orchestrator:
     async def _dispatch(
         self, action: Action, frame: dict[str, Any], t0_trigger_ns: int, t2_obs_ms: float,
         *, gen_id: int | None = None, fanout_k: int = 1, fanout_mode: str | None = None,
+        hud_style: str | None = None, system1_conf: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if self._cancelled or (gen_id is not None and gen_id != self.gen_id):
             rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
@@ -268,8 +341,16 @@ class Orchestrator:
         exec_kw: dict[str, Any] = {"allow_apps": self.allow_apps, "dry_run": self.dry_run}
         if self.hud:
             exec_kw["hud"] = True
-            exec_kw["hud_label"] = self._hud_label(action)
-        ack = await self.bridge.exec_action(action.to_dict(), **exec_kw)
+            exec_kw["hud_label"] = self._hud_label(action, frame, system1_conf=system1_conf)
+            if hud_style is not None:
+                exec_kw["hud_style"] = hud_style
+            exec_kw["hud_duration_ms"] = 1100
+        try:
+            ack = await self.bridge.exec_action(action.to_dict(), **exec_kw)
+        except TypeError:
+            exec_kw.pop("hud_style", None)
+            exec_kw.pop("hud_duration_ms", None)
+            ack = await self.bridge.exec_action(action.to_dict(), **exec_kw)
         rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
                            fanout_k=fanout_k, fanout_mode=fanout_mode)
         rec["t5_action_ms"] = round((time.perf_counter() - t_act) * 1000.0, 2)
@@ -277,10 +358,19 @@ class Orchestrator:
         rec["ack_ok"] = bool(ack.get("ok", True))
         return rec, ack
 
-    async def run(self, task: str, *, max_epochs: int | None = None) -> RunResult:
+    async def run(
+        self,
+        task: str,
+        *,
+        max_epochs: int | None = None,
+        initial_frame: dict[str, Any] | None = None,
+        initial_obs_ms: float | None = None,
+    ) -> RunResult:
         self._run_records = []
         self._cancelled, self._cancel_reason = False, None
         self._cancel_event = asyncio.Event()
+        self._active_task = task
+        self._active_history: list[str] = []
         result = RunResult(records=self._run_records)
         t0_trigger_ns = time.time_ns()
         epoch_limit = self.max_epochs if max_epochs is None else max_epochs
@@ -341,7 +431,9 @@ class Orchestrator:
 
         sub_q = self.bridge.subscribe() if hasattr(self.bridge, "subscribe") else None
         history: list[str] = []
-        pending_frame: dict[str, Any] | None = None
+        self._active_history = history
+        pending_frame: dict[str, Any] | None = initial_frame
+        pending_obs_ms: float | None = initial_obs_ms
         try:
             while result.epochs < epoch_limit:
                 if self._cancelled:
@@ -358,7 +450,12 @@ class Orchestrator:
                     result.halted_reason = str(halt.get("reason", "esc_esc"))
                     self._emit({"event": "halt", "reason": result.halted_reason,
                                 "gen_id": self.gen_id, "dry_run": self.dry_run})
-                    await self._hud_banner(f"HALTED · {result.halted_reason}", style="halt")
+                    banner_txt = (
+                        "HALTED · esc_esc (<600ms)"
+                        if result.halted_reason == "esc_esc"
+                        else f"HALTED · {result.halted_reason}"
+                    )
+                    await self._hud_banner(banner_txt, style="halt", duration_ms=1500)
                     return result
                 result.epochs += 1
                 self.gen_id += 1
@@ -366,9 +463,15 @@ class Orchestrator:
                 t_obs = time.perf_counter()
                 if pending_frame is not None:
                     frame, pending_frame = pending_frame, None
+                    t2_obs_ms = (
+                        float(pending_obs_ms)
+                        if pending_obs_ms is not None
+                        else (time.perf_counter() - t_obs) * 1000.0
+                    )
+                    pending_obs_ms = None
                 else:
                     frame = await self._observe(task, history)
-                t2_obs_ms = (time.perf_counter() - t_obs) * 1000.0
+                    t2_obs_ms = (time.perf_counter() - t_obs) * 1000.0
                 if frame.get("type") == "error":
                     result.status = "error"
                     err = frame.get("error")
@@ -428,6 +531,7 @@ class Orchestrator:
                                 f"TIER-{decision.tier} {decision.verdict.upper()} · "
                                 f"{decision.reason}",
                                 style="block",
+                                duration_ms=2400,
                             )
                             result.status = (
                                 "confirm_required"
@@ -456,14 +560,17 @@ class Orchestrator:
                             })
                             return result
                         rec, ack = await self._dispatch(
-                            s1_action, frame, t0_trigger_ns, t2_obs_ms, gen_id=epoch_gen_id
+                            s1_action, frame, t0_trigger_ns, t2_obs_ms, gen_id=epoch_gen_id,
+                            hud_style="system1", system1_conf=s1.confidence,
                         )
                         rec.update({**s1_meta, "executed": True})
                         self._flush([rec])
                         result.actions_executed.append(s1_action)
                         self._emit({
                             "event": "system1", "action": s1_action.to_line(),
-                            "op": s1_action.op, "t2_obs_ms": round(t2_obs_ms, 2),
+                            "op": s1_action.op,
+                            "target_title": self._ax_target_title(s1_action, frame),
+                            "t2_obs_ms": round(t2_obs_ms, 2),
                             "t3_net_ms": 0.0, "t4_ttft_ms": round(s1.latency_ms, 2),
                             "t5_action_ms": rec["t5_action_ms"], "cost_usd": 0.0,
                             "system1_used": True,
@@ -474,9 +581,11 @@ class Orchestrator:
                             "dry_run": self.dry_run,
                         })
                         s1_label_tag = ""
+                        s1_clicked_role = ""
                         if s1_action.op == "CLICK_AX" and s1_action.id is not None:
                             for el in frame.get("ax", []) or []:
                                 if isinstance(el, dict) and el.get("id") == s1_action.id:
+                                    s1_clicked_role = str(el.get("role") or "")
                                     lbl = str(
                                         el.get("title") or el.get("label")
                                         or el.get("description") or ""
@@ -498,6 +607,10 @@ class Orchestrator:
                                 result.status = "error"
                                 result.error = str(ack.get("detail", "ack_failed"))
                             return result
+                        if not self.dry_run and s1_clicked_role in (
+                            "AXPopUpButton", "AXMenuButton", "AXMenuItem",
+                        ):
+                            await asyncio.sleep(0.18)
                         continue
                 if (
                     self.system1 is not None
@@ -696,6 +809,7 @@ class Orchestrator:
                                 f"TIER-{decision.tier} {decision.verdict.upper()} · "
                                 f"{decision.reason}",
                                 style="block",
+                                duration_ms=2400,
                             )
                             break
                         if action.op == "DONE":
@@ -733,6 +847,7 @@ class Orchestrator:
                         cost = round(sm.cost_usd() + _vision_cost(prepared.vision_metrics), 8)
                         self._emit({
                             "event": "action", "action": action.to_line(), "op": action.op,
+                            "target_title": self._ax_target_title(action, frame),
                             "t2_obs_ms": round(t2_obs_ms, 2),
                             "t3_net_ms": (None if sm.t3_net_ms is None
                                           else round(sm.t3_net_ms, 2)),
@@ -816,7 +931,12 @@ class Orchestrator:
                     reason = result.halted_reason or "esc_esc"
                     self._emit({"event": "halt", "reason": reason,
                                 "gen_id": epoch_gen_id, "dry_run": self.dry_run})
-                    await self._hud_banner(f"HALTED · {reason}", style="halt")
+                    banner_txt = (
+                        "HALTED · esc_esc (<600ms)"
+                        if reason == "esc_esc"
+                        else f"HALTED · {reason}"
+                    )
+                    await self._hud_banner(banner_txt, style="halt", duration_ms=1500)
                     result.status = outcome
                     return result
                 if outcome == "done":

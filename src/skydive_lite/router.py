@@ -440,6 +440,9 @@ def decide_route(
     seen_titles: set[str] = set()
     has_dup_titles = False
     for el in elements:
+        role = el.get("role")
+        if role in _NON_INTERACTIVE_AX_ROLES or role == "AXTab":
+            continue
         raw_t = el.get("title") or el.get("label") or ""
         if raw_t:
             norm_t = _fast_normalize(str(raw_t)).lower()

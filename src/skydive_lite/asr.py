@@ -201,6 +201,8 @@ def ensure_whisper_server(
         "-t", str(_whisper_threads()),
         "-bo", "1",
         "-bs", "1",
+        "-nt",
+        "-nf",
     ]
     try:
         subprocess.Popen(  # noqa: S603 - local binary with validated localhost args
@@ -413,6 +415,8 @@ def transcribe_wav(path: str | Path, backend: str = "auto") -> Transcript:
 
     if backend == "auto":
         server_url = _get_whisper_server_url()
+        if not server_url and _is_whisper_server_healthy(DEFAULT_WHISPER_SERVER_URL, timeout=0.08):
+            server_url = DEFAULT_WHISPER_SERVER_URL
         if server_url:
             res = _transcribe_whisper_server(server_url, wav)
             if res.error is None and res.text:

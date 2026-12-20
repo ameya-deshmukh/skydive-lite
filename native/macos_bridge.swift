@@ -67,15 +67,18 @@ struct AXTarget {
     let rect: CGRect
     let role: String
     let title: String
+    let capturedNs: UInt64
 }
 
 final class State: @unchecked Sendable {
     let lock = NSLock()
+    let writeLock = NSLock()
     var clientFd: Int32?; var halted = false; var lastEscNs: UInt64 = 0; var seq = 0
     var prevPixels: [UInt8]?; var prevW = 0, prevH = 0, prevBpr = 0
     var axMap: [Int: AXTarget] = [:]
     var hudDefault = false; var hudUsed = false
     var lastClickPt: CGPoint? = nil; var lastClickNs: UInt64 = 0
+    var escTap: CFMachPort? = nil
 }
 let state = State()
 
@@ -84,8 +87,9 @@ func sendJSON(_ obj: [String: Any]) {
           let data = try? JSONSerialization.data(withJSONObject: obj)
     else { return }
     var line = data; line.append(0x0A)
-    state.lock.withLock {
-        guard let fd = state.clientFd else { return }
+    let fd: Int32? = state.lock.withLock { state.clientFd }
+    guard let fd = fd else { return }
+    state.writeLock.withLock {
         line.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var off = 0
@@ -206,17 +210,19 @@ func axSnapshot() -> AXSnapshot {
         return safeInt(((x - base) / span * 1000).rounded(), min: 0, max: 1000)
     }
     func visit(_ el: AXUIElement, _ depth: Int) {
-        if depth > maxDepth || snap.elements.count >= 120 || visited > maxVisited { return }
+        if depth > maxDepth || visited > maxVisited { return }
         visited += 1
         let rawRole = axString(el, kAXRoleAttribute as String) ?? ""
         let subrole = axString(el, kAXSubroleAttribute as String) ?? ""
         let isSecure = rawRole == "AXSecureTextField" || subrole == "AXSecureTextField"
         let role = isSecure ? "AXSecureTextField" : rawRole
         if role == "AXSheet" || role == "AXDialog" { snap.modal = true }
-        let frame = axFrame(el)
+        let wantElement = isSecure || INTERACTIVE.contains(role) || LABEL_ROLES.contains(role)
+        let shouldRecord = isSecure || (wantElement && snap.elements.count < 120)
+        let frame = shouldRecord ? axFrame(el) : nil
         if isSecure, let f = frame { snap.secureRects.append(f) }
         let kids = depth < maxDepth ? axChildren(el) : nil
-        if INTERACTIVE.contains(role) || LABEL_ROLES.contains(role) {
+        if shouldRecord {
             var title = ""
             if isSecure {
                 // Never read or transmit the secure field's value.
@@ -269,7 +275,8 @@ func axSnapshot() -> AXSnapshot {
                     }
                     if let f = frame, let b = box {
                         entry["box"] = b
-                        snap.map[id] = AXTarget(el: el, rect: f, role: role, title: title)
+                        snap.map[id] = AXTarget(
+                            el: el, rect: f, role: role, title: title, capturedNs: nowNs())
                     }
                     snap.elements.append(entry)
                 }
@@ -277,14 +284,14 @@ func axSnapshot() -> AXSnapshot {
         }
         if let kids = kids {
             for k in kids {
-                if snap.elements.count >= 120 { break }
+                if visited > maxVisited { break }
                 visit(k, depth + 1)
             }
         }
     }
     if !CFEqual(root, appEl), let appKids = axChildren(appEl) {
         for k in appKids where axString(k, kAXRoleAttribute as String) == "AXMenu" {
-            if snap.elements.count >= 120 { break }
+            if visited > maxVisited { break }
             visit(k, 1)
         }
     }
@@ -346,7 +353,7 @@ func frameChanged(_ cur: UnsafePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int) -
 }
 
 func emitFrame(_ bytes: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int,
-               _ ptsNs: UInt64) {
+               _ ptsNs: UInt64, updateAxMap: Bool = true, cmdId: String? = nil) {
     guard w > 0, h > 0, bpr >= w * 4 else { return }
     let snap = axSnapshot(), di = mainDisplayInfo()
     var redacted = 0
@@ -381,15 +388,24 @@ func emitFrame(_ bytes: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: 
     else { sendError("encode_failed", "could not encode frame"); return }
     let seq: Int = state.lock.withLock {
         state.seq += 1
-        state.axMap = snap.map
+        if updateAxMap {
+            state.axMap = snap.map
+        }
         return state.seq
     }
-    sendJSON([
+    var payload: [String: Any] = [
         "type": "frame", "seq": seq, "pts_ns": ptsNs, "width": w, "height": h,
         "scale": di.scale, "app": snap.app, "bundle_id": snap.bundle,
         "modal_open": snap.modal, "redacted_count": redacted,
         "jpeg_b64": jpeg.base64EncodedString(), "ax": snap.elements,
-    ])
+    ]
+    if let cid = cmdId, !cid.isEmpty {
+        payload["cmd_id"] = cid
+    }
+    if !updateAxMap {
+        payload["background"] = true
+    }
+    sendJSON(payload)
 }
 
 func runAsync<T>(_ body: @escaping () async throws -> T) -> Result<T, Error> {
@@ -430,7 +446,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
             }
             let cfg = SCStreamConfiguration()
             cfg.width = tw; cfg.height = th
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 5)
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.showsCursor = true
             lock.lock(); filter = f; config = cfg; lock.unlock()
@@ -474,7 +490,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
         let ptsSec = pts.isValid ? CMTimeGetSeconds(pts) : -1.0
         let ptsNs = (ptsSec.isFinite && ptsSec >= 0 && ptsSec < 1e9)
             ? UInt64(ptsSec * 1e9) : nowNs()
-        emitFrame(bytes, w, h, bpr, ptsNs)
+        emitFrame(bytes, w, h, bpr, ptsNs, updateAxMap: false)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -489,6 +505,8 @@ func hudAccentColor(_ style: String) -> NSColor {
     switch style.lowercased() {
     case "live":
         return NSColor(srgbRed: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0, alpha: 1.0)
+    case "system1":
+        return NSColor(srgbRed: 168.0 / 255.0, green: 85.0 / 255.0, blue: 247.0 / 255.0, alpha: 1.0)
     case "dry_run":
         return NSColor(srgbRed: 6.0 / 255.0, green: 182.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
     case "block", "halt":
@@ -605,6 +623,7 @@ final class HudOverlay {
     private var actionHideWork: DispatchWorkItem?
     private var bannerHideWork: DispatchWorkItem?
     private var filterSynced = false
+    private var lastDirtyRect: CGRect? = nil
 
     nonisolated init() {}
 
@@ -683,11 +702,39 @@ final class HudOverlay {
         flushView()
     }
 
+    private func currentOverlayBounds(_ v: HudView) -> CGRect? {
+        var acc: CGRect? = nil
+        if let r = v.actionRect {
+            acc = r.insetBy(dx: -260.0, dy: -64.0).intersection(v.bounds)
+        } else if v.actionLabel != nil {
+            acc = CGRect(x: 0, y: 0, width: v.bounds.width, height: min(160.0, v.bounds.height))
+        }
+        if v.bannerText != nil {
+            let bannerBand = CGRect(
+                x: 0, y: max(0, v.bounds.height - 140.0), width: v.bounds.width, height: 140.0)
+            acc = acc.map { $0.union(bannerBand) } ?? bannerBand
+        }
+        return acc
+    }
+
     private func flushView() {
         guard let win = window, let v = view else { return }
         syncWindowFrame(win)
         win.orderFrontRegardless()
-        v.needsDisplay = true
+        let cur = currentOverlayBounds(v)
+        let dirty: CGRect
+        switch (lastDirtyRect, cur) {
+        case let (prev?, now?): dirty = prev.union(now).intersection(v.bounds)
+        case let (prev?, nil): dirty = prev.intersection(v.bounds)
+        case let (nil, now?): dirty = now.intersection(v.bounds)
+        case (nil, nil): dirty = v.bounds
+        }
+        lastDirtyRect = cur
+        if dirty.width > 0 && dirty.height > 0 {
+            v.setNeedsDisplay(dirty)
+        } else {
+            v.needsDisplay = true
+        }
         v.displayIfNeeded()
     }
 
@@ -774,7 +821,7 @@ func doctorDict() -> [String: Any] {
             "scale": di.scale]
 }
 
-func handleSnapshot() {
+func handleSnapshot(_ cmdId: String? = nil) {
     guard CGPreflightScreenCaptureAccess() else {
         sendError("screen_recording_denied", "Screen Recording permission not granted"); return
     }
@@ -802,12 +849,12 @@ func handleSnapshot() {
                     | CGBitmapInfo.byteOrder32Little.rawValue) {
                 ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
-            emitFrame(base, w, h, w * 4, nowNs())
+            emitFrame(base, w, h, w * 4, nowNs(), updateAxMap: true, cmdId: cmdId)
         }
     }
 }
 
-func handleAxSnapshot() {
+func handleAxSnapshot(_ cmdId: String? = nil) {
     let snap = axSnapshot()
     let di = mainDisplayInfo()
     let seq: Int = state.lock.withLock {
@@ -815,7 +862,7 @@ func handleAxSnapshot() {
         state.axMap = snap.map
         return state.seq
     }
-    sendJSON([
+    var payload: [String: Any] = [
         "type": "frame",
         "seq": seq,
         "pts_ns": nowNs(),
@@ -829,7 +876,11 @@ func handleAxSnapshot() {
         "jpeg_b64": "",
         "ax": snap.elements,
         "ax_only": true,
-    ])
+    ]
+    if let cid = cmdId, !cid.isEmpty {
+        payload["cmd_id"] = cid
+    }
+    sendJSON(payload)
 }
 
 let keyCodes: [String: CGKeyCode] = [
@@ -864,7 +915,7 @@ func postClick(_ pt: CGPoint, clicks: Int) {
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
                           mouseCursorPosition: pt, mouseButton: .left) {
         move.post(tap: .cghidEventTap)
-        usleep(3_000)
+        usleep(1_000)
     }
     if needsSameSpotGuard {
         usleep(20_000)
@@ -875,7 +926,7 @@ func postClick(_ pt: CGPoint, clicks: Int) {
             down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             down.post(tap: .cghidEventTap)
         }
-        usleep(10_000)
+        usleep(6_000)
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
                             mouseCursorPosition: pt, mouseButton: .left) {
             up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
@@ -890,7 +941,7 @@ func postClick(_ pt: CGPoint, clicks: Int) {
         state.lastClickPt = pt
         state.lastClickNs = doneNs
     }
-    usleep(8_000)
+    usleep(4_000)
 }
 
 func postKey(_ key: String, flags: CGEventFlags) -> Bool {
@@ -923,6 +974,12 @@ func postText(_ text: String) {
 }
 
 func resolveClickRect(_ target: AXTarget) -> CGRect {
+    let now = nowNs()
+    if target.role != "AXMenuItem",
+       target.rect.width >= 2, target.rect.height >= 2,
+       now >= target.capturedNs, (now - target.capturedNs) < 150_000_000 {
+        return target.rect
+    }
     if let live = axFrame(target.el), live.width >= 2, live.height >= 2 {
         return live
     }
@@ -938,13 +995,45 @@ func resolveClickRect(_ target: AXTarget) -> CGRect {
     return target.rect
 }
 
-func executeAction(_ op: String, _ action: [String: Any]) -> String? {
+func matchingAllowedApp(_ text: String, allowApps: [String]) -> NSRunningApplication? {
+    let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !wanted.isEmpty else { return nil }
+    let allowSet = allowApps.map { $0.lowercased() }
+    for app in NSWorkspace.shared.runningApplications {
+        let name = app.localizedName ?? ""
+        let bid = app.bundleIdentifier ?? ""
+        let matchesTarget =
+            name.caseInsensitiveCompare(wanted) == .orderedSame
+            || bid.caseInsensitiveCompare(wanted) == .orderedSame
+        guard matchesTarget else { continue }
+        if allowSet.isEmpty
+            || allowSet.contains(name.lowercased())
+            || allowSet.contains(bid.lowercased()) {
+            return app
+        }
+    }
+    return nil
+}
+
+func executeAction(
+    _ op: String,
+    _ action: [String: Any],
+    allowApps: [String] = [],
+    preResolvedRect: CGRect? = nil
+) -> String? {
     switch op {
     case "CLICK_AX", "DBLCLICK_AX":
         guard let id = action["id"] as? Int else { return "missing id" }
         let entry: AXTarget? = state.lock.withLock { state.axMap[id] }
         guard let target = entry else { return "unknown_ax_id:\(id)" }
-        let liveRect = resolveClickRect(target)
+        if target.role == "AXMenuItem" {
+            _ = AXUIElementSetMessagingTimeout(target.el, 0.25)
+            if AXUIElementPerformAction(target.el, kAXPressAction as CFString) == .success {
+                usleep(25_000)
+                return nil
+            }
+        }
+        let liveRect = preResolvedRect ?? resolveClickRect(target)
         if target.role == "AXPopUpButton", liveRect.width < 2 || liveRect.height < 2 {
             _ = AXUIElementSetMessagingTimeout(target.el, 0.25)
             _ = AXUIElementPerformAction(target.el, kAXPressAction as CFString)
@@ -995,6 +1084,17 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
         return nil
     case "FOCUS":
         guard let text = action["text"] as? String else { return "missing text" }
+        if let app = matchingAllowedApp(text, allowApps: allowApps) {
+            let targetPid = app.processIdentifier
+            app.activate(options: [])
+            for _ in 0..<25 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid {
+                    break
+                }
+                usleep(10_000)
+            }
+            return nil
+        }
         state.lock.lock(); let map = state.axMap; state.lock.unlock()
         for (_, target) in map {
             let title = axString(target.el, kAXTitleAttribute as String) ?? target.title
@@ -1003,11 +1103,6 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
                 AXUIElementSetAttributeValue(
                     target.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 return nil
-            }
-        }
-        for app in NSWorkspace.shared.runningApplications {
-            if let name = app.localizedName, name.caseInsensitiveCompare(text) == .orderedSame {
-                app.activate(options: []); return nil
             }
         }
         return "focus_target_not_found"
@@ -1040,10 +1135,19 @@ func focusedElementRect() -> (CGRect, Bool)? {
     return (f, isSecure)
 }
 
-func showHudForAction(_ op: String, _ action: [String: Any], dryRun: Bool, customLabel: String?) {
+@discardableResult
+func showHudForAction(
+    _ op: String,
+    _ action: [String: Any],
+    dryRun: Bool,
+    customLabel: String?,
+    customStyle: String? = nil,
+    durationMs: Int? = nil
+) -> CGRect? {
     let mode = dryRun ? "DRY-RUN" : "LIVE"
-    let style = dryRun ? "dry_run" : "live"
+    let style = customStyle ?? (dryRun ? "dry_run" : "live")
     var rect: CGRect? = nil
+    var resolvedClickRect: CGRect? = nil
     var crosshair = false
     var fallbackLabel = "\(mode) · \(op)"
 
@@ -1052,7 +1156,16 @@ func showHudForAction(_ op: String, _ action: [String: Any], dryRun: Bool, custo
         if let id = action["id"] as? Int {
             fallbackLabel = "\(mode) · \(op) #\(id)"
             state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
-            if let target = entry { rect = resolveClickRect(target).insetBy(dx: -3, dy: -3) }
+            if let target = entry {
+                let liveR = resolveClickRect(target)
+                resolvedClickRect = liveR
+                rect = liveR.insetBy(dx: -3, dy: -3)
+                if !target.title.isEmpty {
+                    let preview = target.title.count > 26
+                        ? String(target.title.prefix(25)) + "…" : target.title
+                    fallbackLabel = "\(mode) · CLICK \"\(preview)\""
+                }
+            }
         }
     case "CLICK_XY":
         if let x = action["x"] as? Int, let y = action["y"] as? Int {
@@ -1103,7 +1216,9 @@ func showHudForAction(_ op: String, _ action: [String: Any], dryRun: Bool, custo
     } else {
         label = fallbackLabel
     }
-    hud.showAction(rect: rect, crosshair: crosshair, label: label, style: style, durationMs: 700)
+    let dur = durationMs ?? (dryRun ? 700 : 1100)
+    hud.showAction(rect: rect, crosshair: crosshair, label: label, style: style, durationMs: dur)
+    return resolvedClickRect
 }
 
 func handleExec(_ msg: [String: Any]) {
@@ -1113,6 +1228,8 @@ func handleExec(_ msg: [String: Any]) {
     state.lock.lock(); let defaultHud = state.hudDefault; state.lock.unlock()
     let showHud = (msg["hud"] as? Bool) ?? defaultHud
     let hudLabel = msg["hud_label"] as? String
+    let hudStyle = msg["hud_style"] as? String
+    let hudDurationMs = msg["hud_duration_ms"] as? Int
     func ack(_ ok: Bool, _ detail: String) {
         sendJSON(["type": "ack", "cmd_id": cmdId, "dry_run": dryRun, "ok": ok,
                   "detail": detail, "ts_ns": nowNs()])
@@ -1124,23 +1241,39 @@ func handleExec(_ msg: [String: Any]) {
     if !dryRun && !allowApps.isEmpty {
         let app = NSWorkspace.shared.frontmostApplication
         let name = app?.localizedName ?? "", bid = app?.bundleIdentifier ?? ""
-        if !allowApps.contains(name) && !allowApps.contains(bid) {
+        let frontAllowed = allowApps.contains(name) || allowApps.contains(bid)
+        let focusAllowedApp =
+            op == "FOCUS"
+            && (action["text"] as? String).flatMap {
+                matchingAllowedApp($0, allowApps: allowApps)
+            } != nil
+        if !frontAllowed && !focusAllowedApp {
             if showHud {
                 hud.showBanner(
                     text: "BLOCKED · \(name.isEmpty ? "APP" : name)",
-                    style: "block", durationMs: 900)
+                    style: "block", durationMs: 2400)
             }
             ack(false, "app_not_allowed:\(name)"); return
         }
     }
     if dryRun {
         // Dry-run invariant: NEVER post OS events. Log the synthetic event only.
-        if showHud { showHudForAction(op, action, dryRun: true, customLabel: hudLabel) }
+        if showHud {
+            showHudForAction(
+                op, action, dryRun: true, customLabel: hudLabel,
+                customStyle: hudStyle, durationMs: hudDurationMs)
+        }
         logStderr("[dry-run] exec \(op) \(action)\n")
         ack(true, "dry_run"); return
     }
-    if showHud { showHudForAction(op, action, dryRun: false, customLabel: hudLabel) }
-    if let err = executeAction(op, action) { ack(false, err) } else { ack(true, "ok") }
+    let preResolved: CGRect? = showHud ? showHudForAction(
+        op, action, dryRun: false, customLabel: hudLabel,
+        customStyle: hudStyle, durationMs: hudDurationMs) : nil
+    if let err = executeAction(op, action, allowApps: allowApps, preResolvedRect: preResolved) {
+        ack(false, err)
+    } else {
+        ack(true, "ok")
+    }
 }
 
 func handleHudBanner(_ msg: [String: Any]) {
@@ -1165,8 +1298,8 @@ func handleMessage(_ msg: [String: Any]) {
         if let cid = msg["cmd_id"] { d["cmd_id"] = cid }
         d["dry_run"] = true; d["ts_ns"] = nowNs()
         sendJSON(d)
-    case "snapshot": handleSnapshot()
-    case "ax_snapshot": handleAxSnapshot()
+    case "snapshot": handleSnapshot(msg["cmd_id"] as? String)
+    case "ax_snapshot": handleAxSnapshot(msg["cmd_id"] as? String)
     case "exec": handleExec(msg)
     case "hud_banner": handleHudBanner(msg)
     default: sendError("unknown_type", "\(msg["type"] ?? "")")
@@ -1203,7 +1336,14 @@ func handleEscape() {
 func startEscTap() {
     let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
     let callback: CGEventTapCallBack = { _, type, event, _ in
-        if type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53 {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let tap: CFMachPort? = state.lock.withLock { state.escTap }
+            if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown,
+           event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()),
+           event.getIntegerValueField(.keyboardEventKeycode) == 53 {
             handleEscape()
         }
         return Unmanaged.passUnretained(event)
@@ -1214,6 +1354,7 @@ func startEscTap() {
         logStderr("[bridge] esc-esc event tap unavailable (accessibility permission?)\n")
         return
     }
+    state.lock.withLock { state.escTap = tap }
     guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return }
     Thread {
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)

@@ -684,8 +684,10 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     src = DEFAULT_SOURCE.read_text(encoding="utf-8")
 
     # 1. ax_snapshot dispatch & zero-capture implementation
-    assert 'case "ax_snapshot": handleAxSnapshot()' in src
-    ax_fn_match = re.search(r"func handleAxSnapshot\(\) \{.*?\n\}", src, flags=re.DOTALL)
+    assert 'case "ax_snapshot": handleAxSnapshot(msg["cmd_id"] as? String)' in src
+    ax_fn_match = re.search(
+        r"func handleAxSnapshot\(_ cmdId: String\? = nil\) \{.*?\n\}", src, flags=re.DOTALL
+    )
     assert ax_fn_match is not None, "handleAxSnapshot() missing"
     ax_fn = ax_fn_match.group(0)
     assert "axSnapshot()" in ax_fn
@@ -698,8 +700,9 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     for forbidden in ("SCScreenshotManager", "encodeJPEG", "captureRef"):
         assert forbidden not in ax_fn
 
-    # 2. Adaptive postClick dwell (3+10+8 ms ~21ms) + same-spot double-click guard in State
+    # 2. Adaptive postClick dwell + same-spot double-click guard in State
     assert "final class State: @unchecked Sendable" in src
+    assert "let writeLock = NSLock()" in src
     assert "var lastClickPt: CGPoint? = nil" in src
     assert "var lastClickNs: UInt64 = 0" in src
     click_fn_match = re.search(
@@ -713,9 +716,9 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     assert "state.lastClickNs" in click_fn
     assert "12.0" in click_fn
     assert "80_000_000" in click_fn
-    assert "usleep(3_000)" in click_fn
-    assert "usleep(10_000)" in click_fn
-    assert "usleep(8_000)" in click_fn
+    assert "usleep(1_000)" in click_fn
+    assert "usleep(6_000)" in click_fn
+    assert "usleep(4_000)" in click_fn
     assert "usleep(20_000)" in click_fn
     for old_sleep in ("usleep(12_000)", "usleep(15_000)"):
         assert old_sleep not in click_fn
@@ -760,7 +763,7 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     assert "kAXDescriptionAttribute" in ax_snap
     assert 'entry["expanded"] = true' in ax_snap
     exec_fn_match = re.search(
-        r"func executeAction\(_ op: String, _ action: \[String: Any\]\) -> String\? \{.*?\n\}",
+        r"func executeAction\([^)]*\) -> String\? \{.*?\n\}",
         src,
         flags=re.DOTALL,
     )
