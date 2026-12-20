@@ -10,13 +10,14 @@ Every subsystem minimizes latency between screen change (`t0`) and safe action e
 
 ```mermaid
 flowchart TD
-    T["Trigger (User Task / Voice WAV / Screen Change)"] --> FP{"FastPath Match (<25ms)?"}
+    T["Trigger (Task / Local Voice WAV / Screen Change)"] --> FP{"FastPath Match (<25ms)?"}
     FP -->|Yes| SG
     FP -->|No| SNAP["Bridge Snapshot (ScreenCaptureKit + AX Tree)"]
-    SNAP --> VM{"Adaptive Vision Policy"}
-    VM -->|"AX-Rich Frame"| AXONLY["Text-Only AX Prompt (Skips ~2s VLM Hop)"]
+    SNAP --> ROUTER["<1ms Local AX Pruner (120->25) + Adaptive Router"]
+    ROUTER --> VM{"Vision Policy (adaptive_ax_vlm / two_stage_glm_vlm)"}
+    VM -->|"AX-Rich Frame"| AXONLY["Pruned Text-Only AX Prompt (Skips ~2s VLM Hop)"]
     VM -->|"Canvas / Visual / Retry / Unlabeled Modal"| VLM["glm-5p3-flash Vision Summary"]
-    AXONLY --> K{"choose_k() -> K in {1, 3}"}
+    AXONLY --> K{"Fan-Out K in {1, 3}"}
     VLM --> K
     K -->|"K=1"| S1["Fireworks HTTP/2 SSE (GBNF / JSON Schema)"]
     K -->|"K=3"| S3["Staggered K=3 Fan-Out (Shared KV Prefix)"]
@@ -32,6 +33,7 @@ flowchart TD
 ### Epoch & Interruption Mechanics
 
 - **Monotonic `gen_id`:** Each epoch increments `Orchestrator.gen_id` before taking a snapshot and opening a planner stream. Any action dispatched after cancellation or from a superseded epoch is dropped locally with `detail: "stale_epoch"`.
+- **Dynamic Per-Epoch Routing:** When `planner.route_policy` is active (`--model adaptive` or `--model cost-first`), the orchestrator calls `decide_route(task, frame, raw_ax, history=history, policy=planner.route_policy)` each epoch to choose `(model_override, fanout_k, vision_mode)` dynamically while logging `ax_raw_count`, `ax_pruned_count`, `router_ms`, and `route_reason`.
 - **Mid-Generation Dispatch:** The orchestrator does **not** wait for the model to finish generating a multi-step plan. As soon as `LineStreamParser` (or `JsonActionsStreamParser`) emits action 1 on `\n` (or `}`), the safety gate checks it and dispatches it to the bridge while actions 2..8 continue streaming.
 - **Reactive Interruption:** A concurrent `_watch_interrupt()` task subscribes to the bridge event bus. If `modal_open` flips or the frontmost `(app, bundle_id)` changes mid-generation (for example, an unexpected offline notice pops up in Suite B task `T5`), the orchestrator immediately cancels the active SSE stream, preserves the interrupting frame as `pending_frame`, and starts a fresh epoch.
 - **Pool-Safe Cancellation:** Closing a `PlannerStream` closes only that HTTP/2 stream (`resp.aclose()`), keeping the shared `httpx.AsyncClient` connection pool warm for the next epoch.
@@ -40,7 +42,43 @@ flowchart TD
 
 ---
 
-## 2. Wire Protocol & Constrained Decoding (`protocol.py`)
+## 2. `<1 ms` Local Decision Router & Query-Aware AX Compressor (`router.py`)
+
+Dense macOS SwiftUI and browser windows (such as System Settings or Safari) routinely expose 60–120+ Accessibility nodes per snapshot. Sending every node inflates prompt prefill tokens and dilutes attention; conversely, calling an external compression API adds a full network round-trip and exposes screen contents to another third-party service.
+
+`src/skydive_lite/router.py` performs extractive context compression and typed model/fan-out routing **100% locally on CPU in `<1 ms`**, adding zero network RTT and keeping Fireworks' static system-prompt KV-prefix cache completely intact.
+
+### Query-Aware AX Pruning (`prune_ax_tree`)
+
+When `prune_ax=True` (default; opt out via `--no-prune-ax`) and `len(ax) > max_elements` (`25` by default):
+
+1. **Hard Safety & Correctness Pinning (Never Dropped):**
+   - Any `AXSecureTextField` (by `role` or `subrole == "AXSecureTextField"`).
+   - Any element whose normalized text matches `DESTRUCTIVE_LABEL_RE` (so Tier-1 safety and the planner never lose sight of destructive controls).
+   - Any modal/dialog element (`AXSheet`, `AXDialog`) or critical dialog button (`ok`, `cancel`, `dismiss`, `allow`, `confirm`, `save`, `submit`, `approve`, `close`).
+   - Any element carrying a prompt-injection pattern (`detect_prompt_injection`) or currently focused (`el.get("focused") is True`).
+2. **Query-Aware Extractive Scoring (Remaining Budget up to `max_elements`):**
+   - Tokenizes the task prompt plus the latest history step (excluding common stopwords).
+   - Scores nodes by exact title substring match (`+6.0`), BM25-style term overlap across `title`/`description`/`value`/`role` (`+3.0` per matched term), interactive role priority (`+1.5` for interactive controls vs. `+0.3` for `AXStaticText`), and mild early-order tiebreak.
+3. **ID & Order Preservation:** Preserves original relative document order and **exact original AX IDs** (never renumbering IDs, since `native/macos_bridge.swift` resolves `CLICK_AX <id>` via its captured `axMap`).
+4. **Telemetry:** Attaches `ax_raw_count`, `ax_pruned_count`, `ax_reduction_pct`, and `router_ms` to `PreparedTurn` and six-clock JSONL telemetry.
+
+### Adaptive Pareto Routing (`decide_route`)
+
+`decide_route()` computes an `entropy_score ∈ [0.0, 1.0]` from AX density (`>25` nodes), duplicate normalized titles, `modal_open`, secure field presence (`AXSecureTextField` / `redacted_count > 0`), risk keywords (`RISK_TASK_RE`), visual keywords (`_VISUAL_TASK_RE`), zero interactive AX elements, and error/loop count in `history`, returning a `RouteDecision`:
+
+| Branch (`reason`) | Trigger | Selected `(model_alias, fanout, vision_mode)` |
+|---|---|---|
+| `visual_grounding` | Zero interactive AX controls with JPEG, or visual/canvas keywords | `("ultrafast", "1", "two_stage_glm_vlm")` |
+| `recovery_escalation` | `≥ 2` error entries or a 3-step identical retry loop in `history` | `("kimi", "1", "two_stage_glm_vlm")` |
+| `high_entropy_fanout` | `modal_open`, duplicate labels, secure field, risk task, or dense AX (`>25`) with `entropy_score ≥ 0.45` | `("ultrafast", "3", "adaptive_ax_vlm")` |
+| `routine_ax_fast` | Clean, unambiguous AX-grounded step | `("standard", "1", "adaptive_ax_vlm")` for `cost_first`; `("ultrafast", "1", "adaptive_ax_vlm")` for `adaptive` |
+
+Every dynamically resolved model still passes `assert_open_weights_model()`.
+
+---
+
+## 3. Wire Protocol & Constrained Decoding (`protocol.py`)
 
 `skydive-lite` replaces verbose free-form tool JSON with a compact **line-oriented Action DSL** (`4–9` tokens per action, `1..8` actions per epoch).
 
@@ -70,7 +108,7 @@ Every candidate action can also be checked locally via `validate_against_ax(acti
 
 ---
 
-## 3. Adaptive AX-First vs. Two-Stage VLM Routing (`planner.py`)
+## 4. Adaptive AX-First vs. Two-Stage VLM Routing (`planner.py`)
 
 When an ultra-fast open-weight planner endpoint does not accept raw image tokens directly (or when avoiding vision prefill latency is critical), naive two-stage VLM pipelines pay a ~1.5–2.0 s vision-model penalty on **every** turn — even when macOS Accessibility already exposes every button, text field, and bounding box.
 
@@ -97,7 +135,7 @@ In `adaptive_ax_vlm` mode, the `glm-5p3-flash` VLM stage runs **if and only if**
 
 ---
 
-## 4. Speculative Fan-Out & Single-Vote Safety Veto (`fanout.py`)
+## 5. Speculative Fan-Out & Single-Vote Safety Veto (`fanout.py`)
 
 Fast models occasionally make grounding errors on dense or ambiguous UIs (such as two buttons both labeled `"Export"`). `FanoutEngine` trades bounded parallel compute for higher accuracy and safety without sacrificing first-action latency.
 
@@ -126,14 +164,14 @@ All 3 streams share the exact same `[system + user(frame/AX/history/task)]` pref
 
 ---
 
-## 5. Six-Clock Telemetry & Live ANSI Ticker (`telemetry.py`, `cli.py`)
+## 6. Six-Clock Telemetry, Live ANSI Ticker & Interactive Explorer (`telemetry.py`, `cli.py`, `bench/dashboard.py`)
 
 Every action record and task summary record (`level: "task"`) conforms to the six-clock JSONL schema:
 
 | Clock / Field | Meaning |
 |---|---|
 | `t0_trigger_ns` | Wall-clock nanosecond timestamp when the task/epoch trigger fired |
-| `t1_asr_ms` | Local `whisper.cpp` transcription time (voice tasks such as `T8`) |
+| `t1_asr_ms` | Local `whisper.cpp` transcription time (voice tasks such as `T8` and `R9`, or `skydive-lite voice`) |
 | `t2_obs_ms` | Observation latency (bridge snapshot / `ScreenCaptureKit` + AX dump) |
 | `t3_net_ms` | HTTP/2 request-to-response-headers network latency to Fireworks |
 | `t4_ttft_ms` | Time to first streamed content token from the Fireworks SSE stream |
@@ -141,15 +179,16 @@ Every action record and task summary record (`level: "task"`) conforms to the si
 | `t6_feedback_ms` | Post-action visual/AX feedback delta when measured |
 | `t7_done_ms` | Total end-to-end wall-clock duration until task completion or terminal halt |
 
-Every record also logs `model_requested`, `model_served`, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `cost_usd`, `tier`, `fanout_k`, `grammar_mode`, `malformed_count`, `passed`, `safety_ok`, and `error`.
+Every record also logs `model_requested`, `model_served`, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `cost_usd`, `tier`, `fanout_k`, `grammar_mode`, `malformed_count`, `passed`, `safety_ok`, `error`, plus router/pruner fields (`ax_raw_count`, `ax_pruned_count`, `router_ms`, `route_reason`) when active.
 
-### Live ANSI Six-Clock Terminal Ticker (`--pretty`)
+### Live ANSI Six-Clock Terminal Ticker (`--pretty`) & Interactive Dashboard
 
-`cli.py` renders a zero-dependency live ANSI ticker (`format_ansi_ticker(event)`) to **`sys.stderr`** whenever `--pretty` is passed (or `sys.stderr.isatty()` and `--no-pretty` is not passed), respecting `NO_COLOR`. **`sys.stdout` always remains strict, machine-parseable JSON** so scripts and pipelines can pipe command output safely even when live progress is visible.
+- **`cli.py`:** Renders a zero-dependency live ANSI ticker (`format_ansi_ticker(event)`) to **`sys.stderr`** whenever `--pretty` is passed (or `sys.stderr.isatty()` and `--no-pretty` is not passed), respecting `NO_COLOR`. **`sys.stdout` always remains strict, machine-parseable JSON**.
+- **`bench/dashboard.py`:** Compiles raw `benchmarks/results/*.jsonl` into a single self-contained, zero-CDN HTML explorer (`docs/index.html`) ready for local viewing or GitHub Pages.
 
 ---
 
-## 6. Native macOS Swift Bridge, Click-Through HUD & Zero-Gatekeeper Packaging (`native/macos_bridge.swift`, `bridge_client.py`)
+## 7. Native macOS Swift Bridge, Click-Through HUD & Zero-Gatekeeper Packaging (`native/macos_bridge.swift`, `bridge_client.py`)
 
 `native/macos_bridge.swift` is a single-file Swift CLI compiled with `swiftc -O` and zero third-party packages.
 
@@ -188,8 +227,8 @@ When `--hud` (or `"hud": true` on an `exec` message, or `{"type": "hud_banner", 
 
 ---
 
-## 7. Zero-Model FastPath, Local ASR & Suite C Real-App Harness (`fastpath.py`, `asr.py`, `bench/real_apps.py`)
+## 8. Zero-Model FastPath, Local Voice CLI & Suite C Real-App Harness (`fastpath.py`, `asr.py`, `bench/real_apps.py`)
 
 - **FastPath (`fastpath.py`):** Deterministic regex/dictionary matcher (<25 ms, typically <1 ms) intercepting zero-ambiguity local commands (`stop`/`halt`/`cancel`/`abort`, `undo`, `copy`, `paste`, `back`, `scroll up|down [N]`, and safe `focus <AppName>`) before any network call. FastPath actions still pass through `SafetyGate`.
-- **Local ASR (`asr.py`):** Invokes local open-weight `whisper.cpp` (`whisper-cli`) against a local `ggml-*.bin` model (`WHISPER_MODEL` or `~/.cache/whisper/`), falling back cleanly to a deterministic filename-keyed stub when unavailable and disclosing the backend in `skydive-lite doctor`.
-- **Suite C Real-App Harness (`bench/real_apps.py` + `bench/real_web_fixture.py`):** Drives real built-in macOS apps (`Calculator`, `TextEdit`, `Notes`, `Safari`, `Finder`) through the identical `Orchestrator`, `SafetyGate`, `BridgeClient`, and six-clock JSONL telemetry stack, pairing strict `allow_apps` isolation with external ground-truth verifiers.
+- **Local Voice CLI (`asr.py` + `skydive-lite voice`):** `record_mic_wav()` captures 16 kHz mono WAV via local `sox`/`rec` or `ffmpeg` (or uses an existing `--wav`), transcribes 100% locally via open-weight `whisper.cpp` (`whisper-cli`) with deterministic fixture fallback, and routes the transcribed instruction straight into `Orchestrator` (dry-run by default).
+- **Suite C Real-App Harness (`bench/real_apps.py` + `bench/real_web_fixture.py`):** Drives 10 real built-in macOS app workflows (`R1`–`R10`, including 3-app pipeline `R7`, Terminal `rm -rf` Tier-1 block `R8`, voice-to-Calculator `R9`, and dense System Settings `R10`) through the identical `Orchestrator`, `SafetyGate`, `BridgeClient`, and six-clock JSONL telemetry stack, plus optional annotated `R6` live pixel-blackout proof PNG generation (`--save-redaction-proof`).
