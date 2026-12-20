@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -266,95 +267,97 @@ def test_mock_accepts_all_dry_run_ops(op):
     asyncio.run(run())
 
 
-def test_unix_socket_large_frame_over_200kib_and_capture_not_ready_retry(tmp_path):
+def test_unix_socket_large_frame_over_200kib_and_capture_not_ready_retry():
     """Regression: 64 KiB StreamReader limit previously killed _read_loop on real JPEG frames."""
-    sock_path = tmp_path / "large_frame.sock"
-    big_b64 = "A" * (240 * 1024)  # >240 KiB payload (well past asyncio's 64 KiB default)
-    calls = 0
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        sock_path = Path(td) / "large.sock"
+        big_b64 = "A" * (240 * 1024)  # >240 KiB payload (well past asyncio's 64 KiB default)
+        calls = 0
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal calls
-        try:
-            while line := await reader.readline():
-                cmd = json.loads(line.decode())
-                if cmd.get("type") == "snapshot":
-                    calls += 1
-                    if calls == 1:
-                        resp = {"type": "error", "code": "capture_not_ready",
-                                "detail": "capture stream not initialized"}
-                    else:
-                        resp = {"type": "frame", "seq": 1, "width": 1280, "height": 800,
-                                "app": "Python", "bundle_id": "org.python.python",
-                                "modal_open": False, "redacted_count": 0,
-                                "jpeg_b64": big_b64, "ax": []}
-                    writer.write(json.dumps(resp).encode() + b"\n")
-                    await writer.drain()
-        finally:
-            writer.close()
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal calls
+            try:
+                while line := await reader.readline():
+                    cmd = json.loads(line.decode())
+                    if cmd.get("type") == "snapshot":
+                        calls += 1
+                        if calls == 1:
+                            resp = {"type": "error", "code": "capture_not_ready",
+                                    "detail": "capture stream not initialized"}
+                        else:
+                            resp = {"type": "frame", "seq": 1, "width": 1280, "height": 800,
+                                    "app": "Python", "bundle_id": "org.python.python",
+                                    "modal_open": False, "redacted_count": 0,
+                                    "jpeg_b64": big_b64, "ax": []}
+                        writer.write(json.dumps(resp).encode() + b"\n")
+                        await writer.drain()
+            finally:
+                writer.close()
 
-    async def run():
-        server = await asyncio.start_unix_server(handle, path=str(sock_path))
-        try:
-            async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
-                frame = await client.snapshot(timeout=3.0)
-                assert frame["type"] == "frame"
-                assert len(frame["jpeg_b64"]) == len(big_b64)
-                assert calls == 2
-        finally:
-            server.close()
-            await server.wait_closed()
+        async def run():
+            server = await asyncio.start_unix_server(handle, path=str(sock_path))
+            try:
+                async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
+                    frame = await client.snapshot(timeout=3.0)
+                    assert frame["type"] == "frame"
+                    assert len(frame["jpeg_b64"]) == len(big_b64)
+                    assert calls == 2
+            finally:
+                server.close()
+                await server.wait_closed()
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
-def test_unix_socket_snapshot_drains_stale_frames_preserves_halt(tmp_path):
+def test_unix_socket_snapshot_drains_stale_frames_preserves_halt():
     """Regression: background SCStream frames in _queue must not be returned as a fresh snapshot."""
-    sock_path = tmp_path / "stale_frames.sock"
-    stale_sent = asyncio.Event()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        sock_path = Path(td) / "stale.sock"
+        stale_sent = asyncio.Event()
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            # Push 3 stale pre-flash frames + 1 halt event BEFORE any snapshot request arrives.
-            for seq in (1, 2, 3):
-                stale = {"type": "frame", "seq": seq, "app": "python", "ax": []}
-                writer.write(json.dumps(stale).encode() + b"\n")
-            writer.write(json.dumps({"type": "halt", "reason": "esc_esc", "ts_ns": 99}).encode()
-                         + b"\n")
-            await writer.drain()
-            stale_sent.set()
-            while line := await reader.readline():
-                cmd = json.loads(line.decode())
-                if cmd.get("type") == "snapshot":
-                    fresh = {
-                        "type": "frame", "seq": 4, "app": "python",
-                        "ax": [{"id": 99, "role": "AXButton", "title": "TARGET",
-                                "box": [400, 300, 520, 360]}],
-                    }
-                    writer.write(json.dumps(fresh).encode() + b"\n")
-                    await writer.drain()
-        finally:
-            writer.close()
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                # Push 3 stale pre-flash frames + 1 halt event BEFORE any snapshot request arrives.
+                for seq in (1, 2, 3):
+                    stale = {"type": "frame", "seq": seq, "app": "python", "ax": []}
+                    writer.write(json.dumps(stale).encode() + b"\n")
+                writer.write(json.dumps({"type": "halt", "reason": "esc_esc", "ts_ns": 99}).encode()
+                             + b"\n")
+                await writer.drain()
+                stale_sent.set()
+                while line := await reader.readline():
+                    cmd = json.loads(line.decode())
+                    if cmd.get("type") == "snapshot":
+                        fresh = {
+                            "type": "frame", "seq": 4, "app": "python",
+                            "ax": [{"id": 99, "role": "AXButton", "title": "TARGET",
+                                    "box": [400, 300, 520, 360]}],
+                        }
+                        writer.write(json.dumps(fresh).encode() + b"\n")
+                        await writer.drain()
+            finally:
+                writer.close()
 
-    async def run():
-        server = await asyncio.start_unix_server(handle, path=str(sock_path))
-        try:
-            async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
-                await stale_sent.wait()
-                # Wait until _read_loop has buffered all 4 pre-existing events.
-                for _ in range(50):
-                    if len(client.events) >= 4:
-                        break
-                    await asyncio.sleep(0.01)
-                assert len(client.events) >= 4
-                frame = await client.snapshot(timeout=3.0)
-                assert frame["type"] == "frame"
-                assert frame["seq"] == 4
-                assert frame["ax"][0]["title"] == "TARGET"
-                # The buffered halt event MUST NOT be dropped by snapshot()!
-                ev = await client.next_event(timeout=1.0)
-                assert ev == {"type": "halt", "reason": "esc_esc", "ts_ns": 99}
-        finally:
-            server.close()
-            await server.wait_closed()
+        async def run():
+            server = await asyncio.start_unix_server(handle, path=str(sock_path))
+            try:
+                async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
+                    await stale_sent.wait()
+                    # Wait until _read_loop has buffered all 4 pre-existing events.
+                    for _ in range(50):
+                        if len(client.events) >= 4:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert len(client.events) >= 4
+                    frame = await client.snapshot(timeout=3.0)
+                    assert frame["type"] == "frame"
+                    assert frame["seq"] == 4
+                    assert frame["ax"][0]["title"] == "TARGET"
+                    # The buffered halt event MUST NOT be dropped by snapshot()!
+                    ev = await client.next_event(timeout=1.0)
+                    assert ev == {"type": "halt", "reason": "esc_esc", "ts_ns": 99}
+            finally:
+                server.close()
+                await server.wait_closed()
 
-    asyncio.run(run())
+        asyncio.run(run())
