@@ -546,6 +546,7 @@ async def _run_single_task(
     fanout: str,
     hud: bool,
     on_event: Callable[[dict[str, Any]], None] | None,
+    system1: Any = None,
     sandbox_root: Path,
     web_server: RealWebFixtureServer | None,
     web_client: httpx.Client | None,
@@ -618,6 +619,7 @@ async def _run_single_task(
         "trial": trial,
         "hud": hud,
         "on_event": on_event,
+        "system1": system1,
     }
     orch = Orchestrator(**_filtered_kwargs(Orchestrator.__init__, orch_kwargs))
     t_start = time.perf_counter()
@@ -745,6 +747,7 @@ async def run_real_bench(
     vision_mode: str | None = None,
     hud: bool = False,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    system1: Any = None,
     out_dir: Path | None = None,
     sandbox_dir: Path | None = None,
     wire_mode: str | None = None,
@@ -815,6 +818,7 @@ async def run_real_bench(
                     fanout=fanout,
                     hud=hud,
                     on_event=on_event,
+                    system1=system1,
                     sandbox_root=sandbox_root,
                     web_server=web_server,
                     web_client=web_client,

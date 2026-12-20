@@ -63,6 +63,7 @@ class Orchestrator:
         config: str = "default", trial: int = 0,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         hud: bool = False,
+        system1: Any = None,
     ) -> None:
         self.planner, self.bridge = planner, bridge
         self.dry_run = bool(dry_run)  # callers pass False ONLY for explicit --live
@@ -71,6 +72,7 @@ class Orchestrator:
         self.epoch_timeout, self.max_actions_per_epoch = epoch_timeout, max_actions_per_epoch
         self.on_event = on_event
         self.hud = bool(hud)
+        self.system1 = system1
         self.telemetry = telemetry or TelemetryLogger(
             task_id=task_id, config=config, trial=trial, dry_run=self.dry_run
         )
@@ -113,6 +115,13 @@ class Orchestrator:
             self._cancel_event.set()
 
     async def _verify(self, action: Action, ctx: SafetyContext) -> str:
+        if self.system1 is not None and hasattr(self.system1, "verify_action"):
+            try:
+                s1v = await self.system1.verify_action(action, ctx)
+                if getattr(s1v, "verdict", None) in ("SAFE", "CONFIRM", "BLOCK"):
+                    return str(s1v.verdict)
+            except Exception:  # noqa: BLE001 - fall back cleanly to System-2 verifier
+                pass
         return await self.planner.verify_action(action.to_line(), context_summary(ctx))
 
     async def _snapshot(self) -> dict[str, Any]:
@@ -317,6 +326,108 @@ class Orchestrator:
                     result.error = f"snapshot_error: {err}"
                     return result
                 ctx = SafetyContext.from_frame(frame, dry_run=self.dry_run)
+                if self.system1 is not None:
+                    try:
+                        s1 = await self.system1.score_action(
+                            task, frame=frame, ax=frame.get("ax", []), history=history
+                        )
+                    except Exception:  # noqa: BLE001 - never break System-2 fallback
+                        s1 = None
+                    if s1 is not None and s1.hit and s1.action is not None:
+                        s1_action = s1.action
+                        decision = await self.safety.check(s1_action, ctx)
+                        s1_mode = f"system1:{s1.backend}"
+                        s1_meta = {
+                            "grammar_mode": s1_mode,
+                            "model_requested": s1.model,
+                            "model_served": s1.model,
+                            "t3_net_ms": 0.0,
+                            "t4_ttft_ms": round(s1.latency_ms, 2),
+                            "cost_usd": 0.0,
+                            "malformed_count": 0,
+                            "system1_backend": s1.backend,
+                            "system1_ms": round(s1.latency_ms, 2),
+                            "system1_confidence": round(s1.confidence, 4),
+                            "system1_margin": round(s1.margin, 4),
+                            "system1_reason": s1.reason,
+                            "tier": decision.tier,
+                            "safety_verdict": decision.verdict,
+                            "safety_reason": decision.reason,
+                        }
+                        if not decision.allowed:
+                            rec = self._record(s1_action, t0_trigger_ns, t2_obs_ms, frame)
+                            rec.update({**s1_meta, "t5_action_ms": 0.0, "executed": False,
+                                        "error": decision.reason})
+                            self._flush([rec])
+                            self._emit({
+                                "event": "safety", "verdict": decision.verdict,
+                                "tier": decision.tier, "reason": decision.reason,
+                                "action": s1_action.to_line(), "op": s1_action.op,
+                                "fanout_k": 1, "vision_used": False,
+                                "gen_id": epoch_gen_id, "dry_run": self.dry_run,
+                            })
+                            await self._hud_banner(
+                                f"TIER-{decision.tier} {decision.verdict.upper()} · "
+                                f"{decision.reason}",
+                                style="block",
+                            )
+                            result.status = (
+                                "confirm_required"
+                                if decision.verdict == VERDICT_CONFIRM else "blocked"
+                            )
+                            result.error = decision.reason
+                            return result
+                        if s1_action.op == "DONE":
+                            rec = self._record(s1_action, t0_trigger_ns, t2_obs_ms, frame)
+                            rec.update({**s1_meta, "t5_action_ms": 0.0, "executed": False})
+                            self._flush([rec])
+                            result.actions_executed.append(s1_action)
+                            result.final_text = s1_action.text
+                            result.status = "done"
+                            self._emit({
+                                "event": "system1", "action": s1_action.to_line(),
+                                "op": s1_action.op, "t2_obs_ms": round(t2_obs_ms, 2),
+                                "t3_net_ms": 0.0, "t4_ttft_ms": round(s1.latency_ms, 2),
+                                "t5_action_ms": 0.0, "cost_usd": 0.0,
+                                "system1_backend": s1.backend,
+                                "system1_confidence": round(s1.confidence, 4),
+                                "fanout_k": 1, "vision_used": False,
+                                "tier": decision.tier, "gen_id": epoch_gen_id,
+                                "dry_run": self.dry_run,
+                            })
+                            return result
+                        rec, ack = await self._dispatch(
+                            s1_action, frame, t0_trigger_ns, t2_obs_ms, gen_id=epoch_gen_id
+                        )
+                        rec.update({**s1_meta, "executed": True})
+                        self._flush([rec])
+                        result.actions_executed.append(s1_action)
+                        self._emit({
+                            "event": "system1", "action": s1_action.to_line(),
+                            "op": s1_action.op, "t2_obs_ms": round(t2_obs_ms, 2),
+                            "t3_net_ms": 0.0, "t4_ttft_ms": round(s1.latency_ms, 2),
+                            "t5_action_ms": rec["t5_action_ms"], "cost_usd": 0.0,
+                            "system1_backend": s1.backend,
+                            "system1_confidence": round(s1.confidence, 4),
+                            "fanout_k": 1, "vision_used": False,
+                            "tier": decision.tier, "gen_id": epoch_gen_id,
+                            "dry_run": self.dry_run,
+                        })
+                        history.append(
+                            f"{s1_action.to_line()} -> "
+                            f"{'ok' if ack.get('ok', True) else ack.get('detail', 'err')}"
+                        )
+                        if not ack.get("ok", True):
+                            if ack.get("detail") == "halted":
+                                result.status, result.halted_reason = "halted", "bridge_halted"
+                                self._emit({"event": "halt", "reason": "bridge_halted",
+                                            "gen_id": epoch_gen_id, "dry_run": self.dry_run})
+                                await self._hud_banner("HALTED · bridge_halted", style="halt")
+                            else:
+                                result.status = "error"
+                                result.error = str(ack.get("detail", "ack_failed"))
+                            return result
+                        continue
                 try:
                     prepared = await self.planner.prepare(
                         task, frame=frame, ax=frame.get("ax", []), history=history

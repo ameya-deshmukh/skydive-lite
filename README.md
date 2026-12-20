@@ -40,7 +40,7 @@ flowchart LR
 | [`src/skydive_lite/fanout.py`](src/skydive_lite/fanout.py) | Adaptive `K ∈ {1, 3}` staggered speculative fan-out sharing one KV prefix, early 2-of-3 quorum commit, **single-vote safety veto** (`ASK` or Tier-1 blocks early commit), mid-stream cancellation, 1-token tiebreak, and honest HTTP 429 downgrade. |
 | [`src/skydive_lite/safety.py`](src/skydive_lite/safety.py) | Three-tier safety gate: Tier-0 0 ms allow, Tier-1 0 ms deterministic `CONFIRM_REQUIRED`/`BLOCK` (Unicode-normalized destructive labels, destructive hotkeys, dangerous terminal commands, secure-field guard, prompt-injection escalation), and Tier-2 ~150 ms fail-closed `glm-5p3-flash` verifier. |
 | [`src/skydive_lite/orchestrator.py`](src/skydive_lite/orchestrator.py) & [`cli.py`](src/skydive_lite/cli.py) | Monotonic-epoch (`gen_id`) state machine with mid-generation dispatch, reactive modal/app-change interruption, `Esc-Esc` halt handling, six-clock telemetry, zero-dependency **live ANSI ticker (`--pretty` on `stderr`, pure JSON on `stdout`)**, and `doctor` / `run` / `bench` / `sweep` / `real-bench` subcommands. |
-| [`src/skydive_lite/fastpath.py`](src/skydive_lite/fastpath.py) & [`asr.py`](src/skydive_lite/asr.py) | Zero-model local command router (<25 ms) for `stop`/`halt`, `undo`/`copy`/`paste`/`back`, `scroll`, and safe `focus`, plus 100% local open-weight `whisper.cpp` ASR. |
+| [`src/skydive_lite/fastpath.py`](src/skydive_lite/fastpath.py), [`system1.py`](src/skydive_lite/system1.py) & [`asr.py`](src/skydive_lite/asr.py) | Zero-model local command router (`<25 ms`), **opt-in System-1 single-forward-pass decision scorer / local SLM** (`--system1 lexical\|mlx\|openai-compat\|auto`, confidence-gated cascade into Fireworks System-2), plus 100% local open-weight `whisper.cpp` ASR. |
 | [`bench/fixture_app.py`](bench/fixture_app.py), [`bench/real_apps.py`](bench/real_apps.py), [`bench/real_web_fixture.py`](bench/real_web_fixture.py) | Deterministic native `FixtureApp` (Suites A & B) plus **Suite C (`R1`–`R6`)** concrete real macOS app benchmarks (Calculator, TextEdit, Notes, Safari local CRM & Credentials Vault, Finder sandbox). |
 | [`bench/runner.py`](bench/runner.py), [`bench/report.py`](bench/report.py), [`bench/charts.py`](bench/charts.py) | Automated 7-config sweep, honest Markdown reporter (`BENCHMARKS.md`), and zero-dependency SVG chart generator. |
 
@@ -138,6 +138,13 @@ skydive-lite run "Compute 1337 times 42" --live --hud --pretty --allow-app Calcu
 
 # Real native macOS apps benchmark suite (R1-R6) with HUD + ANSI ticker
 skydive-lite real-bench --live --hud --pretty
+
+# Optional: enable System-1 single-pass decision scorer / local SLM for sub-200 ms clicks
+skydive-lite run "Click Approve Invoice" --live --hud --pretty --allow-app Safari --system1 auto
+# Or local Apple Silicon MLX single-forward-pass SLM (zero network RTT; install `mlx-lm`):
+uv run --with mlx-lm skydive-lite run "Click Save" --live --pretty --system1 mlx
+# Or local Ollama / llama.cpp / vLLM OpenAI-compatible server on 127.0.0.1:
+skydive-lite run "Click Save" --live --pretty --system1 openai-compat --system1-model qwen2.5:0.5b
 ```
 
 ### From Source (Development & Benchmark Sweeps)

@@ -15,6 +15,12 @@ from typing import Any
 from .bridge_client import BridgeClient, MockBridgeClient, bridge_binary, run_bridge_doctor
 from .orchestrator import Orchestrator
 from .planner import VISION_MODES, WIRE_MODES, Planner
+from .system1 import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    SYSTEM1_MODES,
+    create_system1,
+    system1_status,
+)
 from .telemetry import TelemetryLogger
 
 _ANSI = {
@@ -54,6 +60,10 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
     dry = bool(event.get("dry_run", True))
     if kind == "fastpath":
         badge = _c("cyan", "[FASTPATH]")
+    elif kind == "system1":
+        conf = event.get("system1_confidence")
+        pct = f" {int(round(float(conf) * 100))}%" if isinstance(conf, (int, float)) else ""
+        badge = _c("cyan" if dry else "green", f"[SYS1{pct}]")
     elif dry:
         badge = _c("cyan", "[DRY-RUN]")
     else:
@@ -110,18 +120,48 @@ def _add_optics_flags(subparser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_system1_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--system1", choices=SYSTEM1_MODES, default="off",
+        help="Opt-in System-1 single-pass scorer / local SLM "
+             "(off|auto|lexical|mlx|openai-compat; default: off)",
+    )
+    subparser.add_argument(
+        "--system1-model", default=None,
+        help="Open-weights model ID for --system1 mlx or openai-compat",
+    )
+    subparser.add_argument(
+        "--system1-url", default=None,
+        help="Localhost OpenAI-compatible URL for --system1 openai-compat",
+    )
+    subparser.add_argument(
+        "--system1-threshold", type=float, default=DEFAULT_CONFIDENCE_THRESHOLD,
+        help="Calibrated confidence threshold (0-1) required before System-1 dispatches",
+    )
+
+
+def _build_system1(args: argparse.Namespace) -> Any:
+    return create_system1(
+        getattr(args, "system1", "off"),
+        model=getattr(args, "system1_model", None),
+        base_url=getattr(args, "system1_url", None),
+        threshold=float(getattr(args, "system1_threshold", DEFAULT_CONFIDENCE_THRESHOLD)),
+    )
+
+
 async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
     path = bridge_binary() if binary is None else Path(binary)
     from . import asr
     if not path.exists():
         return 1, {"ok": False, "error": "bridge_binary_missing", "path": str(path),
-                   "asr": asr.asr_status()}
+                   "asr": asr.asr_status(), "system1": system1_status()}
     try:
         info = await run_bridge_doctor(path)
     except Exception as exc:  # noqa: BLE001 - surface any doctor failure as JSON
         return 1, {"ok": False, "error": str(exc), "path": str(path),
-                   "asr": asr.asr_status()}
-    return 0, {"ok": True, "binary": str(path), "asr": asr.asr_status(), **info}
+                   "asr": asr.asr_status(), "system1": system1_status()}
+    return 0, {"ok": True, "binary": str(path), "asr": asr.asr_status(),
+               "system1": system1_status(), **info}
 
 
 async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -131,6 +171,10 @@ async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     task = args.task or args.task_opt
     if not task:
         return 2, {"ok": False, "error": "missing task (pass positional or --task)"}
+    try:
+        system1 = _build_system1(args)
+    except Exception as exc:  # noqa: BLE001
+        return 2, {"ok": False, "error": str(exc)}
     planner = Planner(
         api_key=os.environ.get("FIREWORKS_API_KEY"), wire_mode=args.wire_mode,
         vision_mode=args.vision_mode, model=args.model,
@@ -149,12 +193,14 @@ async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             planner=planner, bridge=bridge, telemetry=telemetry, dry_run=dry_run,
             allow_apps=args.allow_app, max_epochs=args.max_epochs, fanout=args.fanout,
             task_id=args.task_id or "cli", config=args.config, trial=args.trial,
-            on_event=_make_ticker(args), hud=hud,
+            on_event=_make_ticker(args), hud=hud, system1=system1,
         )
         result = await orch.run(task)
     finally:
         await bridge.close()
         await planner.aclose()
+        if system1 is not None:
+            await system1.aclose()
     code = 0 if result.status == "done" else 1
     return code, {"ok": code == 0, "dry_run": dry_run, **result.to_dict()}
 
@@ -184,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--trial", type=int, default=0)
     _add_optics_flags(p_run)
+    _add_system1_flags(p_run)
 
     p_bench = sub.add_parser("bench", help="Run the benchmark suite against FixtureApp")
     p_bench.add_argument("--suite", choices=("a", "b", "all"), default="b")
@@ -213,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--report", action="store_true", default=False,
                          help="Also regenerate BENCHMARKS.md")
     _add_optics_flags(p_bench)
+    _add_system1_flags(p_bench)
 
     p_sweep = sub.add_parser(
         "sweep", help="Benchmark sweep: SPECS.md config rows + report + SVG charts")
@@ -248,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     p_real.add_argument("--config", default="real-apps-ultrafast")
     p_real.add_argument("--out-dir", default=None, help="JSONL output directory")
     _add_optics_flags(p_real)
+    _add_system1_flags(p_real)
 
     args = parser.parse_args(argv)
 
@@ -289,18 +338,25 @@ async def _run_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     config = args.config or (f"live-{args.model}" if live else
                              (f"simdisplay-{args.model}" if sim_display
                               else "dryrun-scripted"))
+    try:
+        system1 = _build_system1(args)
+    except Exception as exc:  # noqa: BLE001
+        return 2, {"ok": False, "error": str(exc)}
     kw = _supported_kwargs(run_bench, {
         "suite": args.suite, "tasks": tasks, "trials": args.trials, "config": config,
         "dry_run": dry_run, "live": live, "sim_display": sim_display, "model": args.model,
         "fanout": args.fanout, "wire_mode": args.wire_mode, "vision_mode": args.vision_mode,
         "out_dir": Path(args.out_dir) if args.out_dir else None,
         "port": args.port, "seed": args.seed, "report": args.report,
-        "hud": bool(args.hud), "on_event": _make_ticker(args),
+        "hud": bool(args.hud), "on_event": _make_ticker(args), "system1": system1,
     })
     try:
         result = await run_bench(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any bench failure as JSON
         return 1, {"ok": False, "error": str(exc)}
+    finally:
+        if system1 is not None:
+            await system1.aclose()
     return 0, {"ok": True, "dry_run": dry_run, **result}
 
 
@@ -352,17 +408,24 @@ async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]
     if live and not os.environ.get("FIREWORKS_API_KEY"):
         return 2, {"ok": False, "error": "FIREWORKS_API_KEY is not set (--live needs it)"}
     tasks = [t.strip().upper() for t in (args.tasks or "").split(",") if t.strip()] or None
+    try:
+        system1 = _build_system1(args)
+    except Exception as exc:  # noqa: BLE001
+        return 2, {"ok": False, "error": str(exc)}
     kw = _supported_kwargs(run_real_bench, {
         "tasks": tasks, "trials": args.trials, "config": args.config,
         "dry_run": dry_run, "live": live, "model": args.model, "fanout": args.fanout,
         "vision_mode": args.vision_mode, "hud": bool(args.hud),
-        "on_event": _make_ticker(args),
+        "on_event": _make_ticker(args), "system1": system1,
         "out_dir": Path(args.out_dir) if args.out_dir else None,
     })
     try:
         result = await run_real_bench(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any real-bench failure as JSON
         return 1, {"ok": False, "error": str(exc)}
+    finally:
+        if system1 is not None:
+            await system1.aclose()
     return 0, {"ok": True, "dry_run": dry_run, **result}
 
 

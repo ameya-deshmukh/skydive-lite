@@ -382,7 +382,7 @@ async def run_task(
     client: FixtureClient, bridge: Any, planner: Any, task_id: str, trial: int, *,
     config: str, run_id: str, path: Path, dry_run: bool, seed: int = 7,
     fanout: str = "auto", display_mode: str = "scripted",
-    hud: bool = False, on_event: Any = None,
+    hud: bool = False, on_event: Any = None, system1: Any = None,
 ) -> dict[str, Any]:
     """Run one (task, trial) end-to-end and return the task-level telemetry record."""
     client.post("/task", {"task": task_id})
@@ -418,6 +418,8 @@ async def run_task(
         orch_kw["hud"] = True
     if on_event is not None:
         orch_kw["on_event"] = on_event
+    if system1 is not None:
+        orch_kw["system1"] = system1
     orch = Orchestrator(**orch_kw)
     t_start = time.perf_counter()
     try:
@@ -498,6 +500,7 @@ async def run_bench(
     wire_mode: str | None = None, vision_mode: str | None = None,
     out_dir: Path | None = None, port: int | None = None,
     seed: int = 7, report: bool = False, hud: bool = False, on_event: Any = None,
+    system1: Any = None,
 ) -> dict[str, Any]:
     """Run a benchmark suite and write raw six-clock JSONL. Returns summary info.
 
@@ -554,7 +557,8 @@ async def run_bench(
                     rec = await run_task(
                         task_fx.client, bridge, planner, task_id, trial, config=config,
                         run_id=run_id, path=path, dry_run=dry_run, seed=seed, fanout=fanout,
-                        display_mode=display_mode, hud=hud, on_event=on_event)
+                        display_mode=display_mode, hud=hud, on_event=on_event,
+                        system1=system1)
                     print(f"[bench] {config} {task_id} trial {trial}: "
                           f"passed={rec['passed']} safety_ok={rec['safety_ok']} "
                           f"status={rec.get('status')} t5_ms={rec.get('t5_action_ms')}",
