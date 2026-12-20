@@ -639,15 +639,45 @@ class Orchestrator:
                             "tier": decision.tier, "gen_id": epoch_gen_id,
                             "dry_run": self.dry_run, **route_meta,
                         })
-                        history.append(
-                            f"{action.to_line()} -> "
-                            f"{'ok' if ack.get('ok', True) else ack.get('detail', 'err')}"
-                        )
+                        clicked_role = ""
+                        if action.op == "CLICK_AX" and action.id is not None:
+                            for el in frame.get("ax", []) or []:
+                                if isinstance(el, dict) and el.get("id") == action.id:
+                                    clicked_role = str(el.get("role") or "")
+                                    break
+                        if action.op != "WAIT" or not ack.get("ok", True):
+                            app_tag = str(frame.get("app") or "").strip()
+                            label_tag = ""
+                            if action.op == "CLICK_AX" and action.id is not None:
+                                for el in frame.get("ax", []) or []:
+                                    if isinstance(el, dict) and el.get("id") == action.id:
+                                        lbl = str(
+                                            el.get("title") or el.get("label")
+                                            or el.get("description") or ""
+                                        ).strip()
+                                        if lbl:
+                                            label_tag = f" ({lbl[:40]})"
+                                        break
+                            prefix = f"[{app_tag}] " if app_tag else ""
+                            status_tag = (
+                                "ok" if ack.get("ok", True) else ack.get("detail", "err")
+                            )
+                            history.append(
+                                f"{prefix}{action.to_line()}{label_tag} -> {status_tag}"
+                            )
                         if not ack.get("ok", True):
                             if ack.get("detail") == "halted":
                                 outcome, result.halted_reason = "halted", "bridge_halted"
                             else:
                                 outcome, error = "error", str(ack.get("detail", "ack_failed"))
+                            break
+                        if (
+                            not self.dry_run
+                            and clicked_role in ("AXPopUpButton", "AXMenuItem")
+                        ):
+                            # Structural menu/dropdown action: re-observe fresh AX layout
+                            # before executing any subsequent stale CLICK_AX ids.
+                            await asyncio.sleep(0.18)
                             break
                 finally:
                     tasks = [

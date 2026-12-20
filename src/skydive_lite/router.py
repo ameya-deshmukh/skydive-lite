@@ -246,6 +246,10 @@ def prune_ax_tree(
             el = ax[idx]
             role = str(el.get("role") or "")
             score = _role_priority(role) + 0.15 * (1.0 - idx / raw_n)
+            if role == "AXStaticText":
+                val = el.get("value")
+                if isinstance(val, str) and val.strip() and len(val.strip()) <= 64:
+                    score = max(score, 1.65)
 
             raw_title = str(el.get("title") or el.get("label") or "").strip().lower()
             if raw_title and (

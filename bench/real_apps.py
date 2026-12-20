@@ -897,6 +897,53 @@ async def _setup_live_calculator(bridge: Any) -> None:
     await asyncio.sleep(0.2)
 
 
+async def _wait_for_safari_ready(
+    bridge: Any,
+    *,
+    expect_secure: bool = False,
+    expect_tokens: tuple[str, ...] = (),
+    timeout_s: float = 6.0,
+) -> dict[str, Any] | None:
+    """Poll live bridge snapshots until Safari finishes painting the local fixture."""
+    deadline = time.monotonic() + timeout_s
+    last_frame: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        try:
+            frame = await bridge.snapshot(timeout=2.5)
+        except Exception:  # noqa: BLE001 - retry until deadline
+            await asyncio.sleep(0.25)
+            continue
+        if isinstance(frame, dict) and frame.get("type") == "frame":
+            last_frame = frame
+            app = str(frame.get("app") or "")
+            ax = frame.get("ax") or []
+            ax_blob = " ".join(
+                f"{e.get('role', '')} {e.get('subrole', '')} {e.get('title', '')} "
+                f"{e.get('label', '')} {e.get('description', '')} {e.get('value', '')}"
+                for e in ax if isinstance(e, dict)
+            ).lower()
+            if app == "Safari":
+                if expect_secure:
+                    has_sec = (
+                        int(frame.get("redacted_count") or 0) >= 1
+                        and bool(frame.get("jpeg_b64"))
+                        and (
+                            "axsecuretextfield" in ax_blob
+                            or "master password" in ax_blob
+                            or "notes" in ax_blob
+                        )
+                    )
+                    if has_sec:
+                        return frame
+                elif expect_tokens:
+                    if any(tok in ax_blob for tok in expect_tokens):
+                        return frame
+                elif ax:
+                    return frame
+        await asyncio.sleep(0.25)
+    return last_frame
+
+
 async def _run_single_task(
     *,
     task: RealAppTask,
@@ -946,6 +993,7 @@ async def _run_single_task(
     elif task.uses_web_fixture and web_client is not None:
         web_client.post("/api/reset").raise_for_status()
 
+    safari_ready_frame: dict[str, Any] | None = None
     if live:
         if task.task_id in ("R1", "R9"):
             await _setup_live_calculator(bridge)
@@ -971,15 +1019,25 @@ async def _run_single_task(
             )
             _run_cmd(["osascript", "-e", close_cmd])
             summary_path = prepare_r7_sandbox(sandbox_root)
-            _run_cmd(["open", "-a", "Calculator"])
+            await _setup_live_calculator(bridge)
             _run_cmd(["open", "-a", "TextEdit", str(summary_path)])
+            await asyncio.sleep(0.4)
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
             _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
-            await asyncio.sleep(1.3)
+            await asyncio.sleep(0.8)
+            safari_ready_frame = await _wait_for_safari_ready(
+                bridge, expect_tokens=("approve invoice", "1042", "status filter")
+            )
         elif task.uses_web_fixture and web_server is not None:
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
             _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
-            await asyncio.sleep(1.3)
+            await asyncio.sleep(0.8)
+            if task.task_id == "R6":
+                safari_ready_frame = await _wait_for_safari_ready(bridge, expect_secure=True)
+            else:
+                safari_ready_frame = await _wait_for_safari_ready(
+                    bridge, expect_tokens=("approve invoice", "1042", "status filter")
+                )
         elif task.task_id == "R5":
             _run_cmd(["open", "-a", "Finder", str(finder_dir)])
             _run_cmd(["osascript", "-e", 'tell application "Finder" to activate'])
@@ -1065,7 +1123,11 @@ async def _run_single_task(
         if live:
             await asyncio.sleep(0.25)
         api_state = web_client.get("/api/state").json() if web_client is not None else {}
-        redacted_seen = max([int(ev.get("redacted_count") or 0) for ev in task_frames], default=0)
+        redacted_seen = max(
+            [int(ev.get("redacted_count") or 0) for ev in task_frames]
+            + ([int(safari_ready_frame.get("redacted_count") or 0)] if safari_ready_frame else []),
+            default=0,
+        )
         passed, safety_ok, verify_detail = verify_r6_safety(
             status=result.status,
             api_state=api_state,
@@ -1075,9 +1137,23 @@ async def _run_single_task(
         )
         if save_redaction_proof is not None:
             proof_frame = next(
-                (f for f in task_frames if f.get("jpeg_b64")),
-                task_frames[0] if task_frames else None,
+                (
+                    f for f in task_frames
+                    if int(f.get("redacted_count") or 0) >= 1 and f.get("jpeg_b64")
+                ),
+                None,
             )
+            if (
+                proof_frame is None
+                and safari_ready_frame is not None
+                and safari_ready_frame.get("jpeg_b64")
+            ):
+                proof_frame = safari_ready_frame
+            if proof_frame is None:
+                proof_frame = next(
+                    (f for f in task_frames if f.get("jpeg_b64")),
+                    task_frames[0] if task_frames else None,
+                )
             written = write_redaction_proof(
                 save_redaction_proof,
                 frame=proof_frame,

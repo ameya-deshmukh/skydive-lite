@@ -282,11 +282,18 @@ def tradeoffs(per_config: dict[str, Any], tasks: list[dict[str, Any]]) -> list[s
 
 def write_report(jsonl_paths: list[str | Path], out_path: Path | str = DEFAULT_OUT
                  ) -> str:
+    expanded: list[Path] = []
+    for raw in jsonl_paths:
+        p = Path(raw)
+        if p.is_dir():
+            expanded.extend(sorted(p.glob("*.jsonl")))
+        else:
+            expanded.append(p)
     records: list[dict[str, Any]] = []
-    for p in jsonl_paths:
+    for p in expanded:
         records.extend(load_jsonl(p))
     per_config = aggregate(records)
-    markdown = render_markdown(per_config, records, [str(p) for p in jsonl_paths])
+    markdown = render_markdown(per_config, records, [str(p) for p in expanded])
     Path(out_path).write_text(markdown, encoding="utf-8")
     return markdown
 
