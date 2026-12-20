@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -192,10 +193,39 @@ class BridgeClient(_EventBus):
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._read_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=40)
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self._closed = False
+        self._eof_seen = False
+
+    def is_alive(self) -> bool:
+        """Return True while the bridge transport and subprocess (if owned) are alive."""
+        return (
+            not self._closed
+            and not self._eof_seen
+            and self._writer is not None
+            and not self._writer.is_closing()
+            and (self._proc is None or self._proc.returncode is None)
+        )
+
+    def last_stderr(self, max_lines: int = 10) -> str:
+        """Return the tail of recent bridge stderr lines from the bounded ring buffer."""
+        if not self._stderr_lines or max_lines <= 0:
+            return ""
+        return "\n".join(list(self._stderr_lines)[-max_lines:])
+
+    def _diag_suffix(self) -> str:
+        """Format process returncode and stderr tail for crash/disconnect diagnostics."""
+        parts: list[str] = []
+        if self._proc is not None and self._proc.returncode is not None:
+            parts.append(f"returncode={self._proc.returncode}")
+        stderr_tail = self.last_stderr()
+        if stderr_tail:
+            parts.append(f"stderr={stderr_tail!r}")
+        return f" ({', '.join(parts)})" if parts else ""
 
     async def start(self) -> BridgeClient:
         if self.socket_path is None:
@@ -225,8 +255,40 @@ class BridgeClient(_EventBus):
         self._proc = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._stderr_loop())
+
+    async def _stderr_loop(self) -> None:
+        if self._proc is None or self._proc.stderr is None:
+            return
+        stream = self._proc.stderr
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if text:
+                    self._stderr_lines.append(text)
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 - best-effort diagnostic drain
+            pass
+
+    async def _flush_proc_diagnostics(self) -> None:
+        """Briefly allow exit code and final stderr lines to land after disconnect."""
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=0.05)
+            except TimeoutError:
+                pass
+        if self._stderr_task is not None and not self._stderr_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=0.05)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
 
     async def _connect(self) -> None:
         assert self.socket_path is not None
@@ -234,8 +296,10 @@ class BridgeClient(_EventBus):
         last_err: Exception | None = None
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.returncode is not None:
+                await self._flush_proc_diagnostics()
                 raise ConnectionError(
                     f"bridge exited early with code {self._proc.returncode}"
+                    f"{self._diag_suffix()}"
                 )
             try:
                 self._reader, self._writer = await asyncio.open_unix_connection(
@@ -245,8 +309,10 @@ class BridgeClient(_EventBus):
             except OSError as exc:
                 last_err = exc
                 await asyncio.sleep(0.02)
+        await self._flush_proc_diagnostics()
         raise ConnectionError(
             f"could not connect to bridge socket {self.socket_path}: {last_err}"
+            f"{self._diag_suffix()}"
         )
 
     async def _read_loop(self) -> None:
@@ -255,9 +321,19 @@ class BridgeClient(_EventBus):
             while True:
                 line = await self._reader.readline()
                 if not line:
+                    self._eof_seen = True
                     if not self._closed:
-                        ev = {"type": "error", "code": "bridge_eof",
-                              "detail": "bridge socket closed unexpectedly"}
+                        await self._flush_proc_diagnostics()
+                        ev: dict[str, Any] = {
+                            "type": "error",
+                            "code": "bridge_eof",
+                            "detail": f"bridge socket closed unexpectedly{self._diag_suffix()}",
+                        }
+                        if self._proc is not None and self._proc.returncode is not None:
+                            ev["returncode"] = self._proc.returncode
+                        stderr_tail = self.last_stderr()
+                        if stderr_tail:
+                            ev["stderr"] = stderr_tail
                         self.events.append(ev)
                         self._broadcast(ev)
                         await self._queue.put(ev)
@@ -274,7 +350,13 @@ class BridgeClient(_EventBus):
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # noqa: BLE001 - never die silently on read errors
-            ev = {"type": "error", "code": "bridge_read_error", "detail": repr(exc)}
+            self._eof_seen = True
+            await self._flush_proc_diagnostics()
+            ev = {
+                "type": "error",
+                "code": "bridge_read_error",
+                "detail": f"{exc!r}{self._diag_suffix()}",
+            }
             self.events.append(ev)
             self._broadcast(ev)
             await self._queue.put(ev)
@@ -282,8 +364,16 @@ class BridgeClient(_EventBus):
     async def send(self, cmd: dict[str, Any]) -> None:
         if self._writer is None:
             raise RuntimeError("BridgeClient not started")
-        self._writer.write(json.dumps(cmd).encode() + b"\n")
-        await self._writer.drain()
+        try:
+            self._writer.write(json.dumps(cmd).encode() + b"\n")
+            await self._writer.drain()
+        except ConnectionError as exc:
+            self._eof_seen = True
+            await self._flush_proc_diagnostics()
+            diag = self._diag_suffix()
+            if diag:
+                raise ConnectionError(f"{exc}{diag}") from exc
+            raise
 
     async def next_event(self, timeout: float = 5.0) -> dict[str, Any]:
         """Return the next event emitted by the bridge (frames, halts, acks, ...)."""
@@ -305,12 +395,14 @@ class BridgeClient(_EventBus):
                 if remaining <= 0:
                     raise TimeoutError(
                         f"no matching event for command {cmd.get('type')!r} after {timeout:.1f}s"
+                        f"{self._diag_suffix()}"
                     )
                 try:
                     event = await asyncio.wait_for(self._queue.get(), timeout=remaining)
                 except TimeoutError as exc:
                     raise TimeoutError(
                         f"no matching event for command {cmd.get('type')!r} after {timeout:.1f}s"
+                        f"{self._diag_suffix()}"
                     ) from exc
                 if expect(event):
                     return event
@@ -451,6 +543,9 @@ class BridgeClient(_EventBus):
             except TimeoutError:
                 self._proc.kill()
                 await self._proc.wait()
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
 
@@ -482,20 +577,29 @@ class MockBridgeClient(_EventBus):
         self.events: list[dict[str, Any]] = []
         self.sent: list[dict[str, Any]] = []
         self.halted = False
+        self._closed = False
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 
+    def is_alive(self) -> bool:
+        return not self._closed
+
+    def last_stderr(self, max_lines: int = 10) -> str:
+        return ""
+
     async def start(self) -> MockBridgeClient:
+        self._closed = False
         return self
 
     async def close(self) -> None:
+        self._closed = True
         return None
 
     async def __aenter__(self) -> MockBridgeClient:
-        return self
+        return await self.start()
 
     async def __aexit__(self, *exc: object) -> None:
-        return None
+        await self.close()
 
     def emit(self, event: dict[str, Any]) -> None:
         self.events.append(event)

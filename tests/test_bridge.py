@@ -698,7 +698,7 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     for forbidden in ("SCScreenshotManager", "encodeJPEG", "captureRef"):
         assert forbidden not in ax_fn
 
-    # 2. Adaptive postClick dwell + same-spot double-click guard in State
+    # 2. Adaptive postClick dwell (3+10+8 ms ~21ms) + same-spot double-click guard in State
     assert "final class State: @unchecked Sendable" in src
     assert "var lastClickPt: CGPoint? = nil" in src
     assert "var lastClickNs: UInt64 = 0" in src
@@ -707,18 +707,70 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     )
     assert click_fn_match is not None, "postClick() missing"
     click_fn = click_fn_match.group(0)
+    assert "pt.x.isFinite, pt.y.isFinite" in click_fn
     assert "state.lock.withLock" in click_fn
     assert "state.lastClickPt" in click_fn
     assert "state.lastClickNs" in click_fn
     assert "12.0" in click_fn
     assert "80_000_000" in click_fn
     assert "usleep(3_000)" in click_fn
-    assert "usleep(6_000)" in click_fn
+    assert "usleep(10_000)" in click_fn
+    assert "usleep(8_000)" in click_fn
     assert "usleep(20_000)" in click_fn
-    for old_sleep in ("usleep(8_000)", "usleep(12_000)", "usleep(15_000)"):
+    for old_sleep in ("usleep(12_000)", "usleep(15_000)"):
         assert old_sleep not in click_fn
 
-    # 3. Swift 6.3+ concurrency discipline & hard safety invariants
+    # 3. No raw as! AXUIElement / as! AXValue without an immediately preceding CFGetTypeID guard
+    lines = src.splitlines()
+    for idx, line in enumerate(lines):
+        if "as! AXUIElement" in line:
+            window = "\n".join(lines[max(0, idx - 3) : idx + 1])
+            assert "CFGetTypeID" in window and "AXUIElementGetTypeID()" in window, (
+                f"Unguarded `as! AXUIElement` at line {idx + 1}: {line}"
+            )
+        if "as! AXValue" in line:
+            window = "\n".join(lines[max(0, idx - 6) : idx + 1])
+            assert "CFGetTypeID" in window and "AXValueGetTypeID()" in window, (
+                f"Unguarded `as! AXValue` at line {idx + 1}: {line}"
+            )
+    assert "safeInt(" in src
+    assert "AXUIElementSetMessagingTimeout(" in src
+
+    # 4. sendJSON EINTR/EAGAIN/EWOULDBLOCK write retry + JSON validity guard
+    send_fn_match = re.search(
+        r"func sendJSON\(_ obj: \[String: Any\]\) \{.*?\n\}", src, flags=re.DOTALL
+    )
+    assert send_fn_match is not None, "sendJSON() missing"
+    send_fn = send_fn_match.group(0)
+    assert "JSONSerialization.isValidJSONObject(obj)" in send_fn
+    assert "errno == EINTR" in send_fn
+    assert "errno == EAGAIN" in send_fn
+    assert "errno == EWOULDBLOCK" in send_fn
+    assert "usleep(1_000)" in send_fn
+
+    # 5. Safari AXPopUpButton settle & AXMenuItem attribute fallback (Title -> Value -> Description)
+    ax_snap_match = re.search(
+        r"func axSnapshot\(\) -> AXSnapshot \{.*?\n\}", src, flags=re.DOTALL
+    )
+    assert ax_snap_match is not None
+    ax_snap = ax_snap_match.group(0)
+    assert 'role == "AXMenuItem"' in ax_snap
+    assert "kAXTitleAttribute" in ax_snap
+    assert "kAXValueAttribute" in ax_snap
+    assert "kAXDescriptionAttribute" in ax_snap
+    assert 'entry["expanded"] = true' in ax_snap
+    exec_fn_match = re.search(
+        r"func executeAction\(_ op: String, _ action: \[String: Any\]\) -> String\? \{.*?\n\}",
+        src,
+        flags=re.DOTALL,
+    )
+    assert exec_fn_match is not None
+    exec_fn = exec_fn_match.group(0)
+    assert 'target.role == "AXPopUpButton"' in exec_fn
+    assert "usleep(35_000)" in exec_fn
+    assert "kAXPressAction" in exec_fn
+
+    # 6. Swift 6.3+ concurrency discipline & hard safety invariants
     assert "MainActor.assumeIsolated" in src
     async_fn_match = re.search(r"func refreshFilterAsync\(\) async \{.*?\n    \}", src, re.DOTALL)
     assert async_fn_match is not None
@@ -728,4 +780,151 @@ def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
     assert "AXSecureTextField" in src
     assert "bytes[o] = 0; bytes[o + 1] = 0; bytes[o + 2] = 0; bytes[o + 3] = 255" in src
     assert "600_000_000" in src
+
+
+def _write_fake_bridge(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def test_bridge_client_stderr_ring_buffer_is_alive_and_eof_diagnostics():
+    """Spawned bridge drains stderr into a bounded 40-line ring buffer and surfaces crash info."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        td_path = Path(td)
+        sock_path = td_path / "diag.sock"
+        script = _write_fake_bridge(
+            td_path / "fake_bridge.py",
+            """
+import json, os, socket, sys
+
+sock_idx = sys.argv.index("--socket")
+sock_path = sys.argv[sock_idx + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+for i in range(55):
+    print(f"stderr-line-{i}", file=sys.stderr, flush=True)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+conn, _ = srv.accept()
+f = conn.makefile("rwb", buffering=0)
+line = f.readline()
+cmd = json.loads(line.decode())
+if cmd.get("type") == "doctor":
+    resp = {"type": "doctor", "screen_recording_ok": True, "accessibility_ok": True,
+            "display_width": 1280, "display_height": 800, "scale": 2.0, "dry_run": True}
+    f.write(json.dumps(resp).encode() + b"\\n")
+print("fatal: simulated SwiftUI AX crash", file=sys.stderr, flush=True)
+conn.close()
+srv.close()
+sys.exit(42)
+""",
+        )
+
+        async def run():
+            client = BridgeClient(socket_path=sock_path, binary=script, dry_run=True)
+            assert client.is_alive() is False
+            await client.start()
+            try:
+                assert client.is_alive() is True
+                doc = await client.doctor(timeout=3.0)
+                assert doc["type"] == "doctor"
+                ev = await client.next_event(timeout=3.0)
+                assert ev["type"] == "error"
+                assert ev["code"] == "bridge_eof"
+                assert ev["returncode"] == 42
+                assert "returncode=42" in ev["detail"]
+                assert "simulated SwiftUI AX crash" in ev["detail"]
+                assert client.is_alive() is False
+                # Ring buffer must stay bounded to 40 lines (earliest lines evicted).
+                assert len(client._stderr_lines) == 40
+                all_buffered = "\n".join(client._stderr_lines)
+                assert "stderr-line-0" not in all_buffered
+                assert "stderr-line-54" in all_buffered
+                assert "simulated SwiftUI AX crash" in client.last_stderr()
+            finally:
+                await client.close()
+            assert client.is_alive() is False
+
+        asyncio.run(run())
+
+
+def test_bridge_client_early_exit_connection_error_includes_stderr():
+    """Early bridge crash during start() surfaces exit code + stderr in ConnectionError."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        td_path = Path(td)
+        sock_path = td_path / "early.sock"
+        script = _write_fake_bridge(
+            td_path / "early_exit.py",
+            """
+import sys
+print("bridge startup boom: missing display", file=sys.stderr, flush=True)
+sys.exit(17)
+""",
+        )
+
+        async def run():
+            client = BridgeClient(
+                socket_path=sock_path, binary=script, dry_run=True, start_timeout=2.0
+            )
+            try:
+                with pytest.raises(ConnectionError) as exc_info:
+                    await client.start()
+                msg = str(exc_info.value)
+                assert "17" in msg
+                assert "bridge startup boom" in msg
+                assert client.is_alive() is False
+            finally:
+                await client.close()
+
+        asyncio.run(run())
+
+
+def test_bridge_client_timeout_error_includes_stderr_diagnostics():
+    """TimeoutError on a hung bridge request includes the captured stderr tail."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        td_path = Path(td)
+        sock_path = td_path / "hang.sock"
+        script = _write_fake_bridge(
+            td_path / "hang_bridge.py",
+            """
+import os, socket, sys, time
+
+sock_path = sys.argv[sys.argv.index("--socket") + 1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+print("bridge hung in AX call", file=sys.stderr, flush=True)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+conn, _ = srv.accept()
+time.sleep(5)
+""",
+        )
+
+        async def run():
+            async with BridgeClient(
+                socket_path=sock_path, binary=script, dry_run=True, start_timeout=2.0
+            ) as client:
+                assert client.is_alive() is True
+                with pytest.raises(TimeoutError) as exc_info:
+                    await client.doctor(timeout=0.15)
+                assert "bridge hung in AX call" in str(exc_info.value)
+
+        asyncio.run(run())
+
+
+def test_mock_bridge_is_alive_and_last_stderr():
+    async def run():
+        mock = MockBridgeClient()
+        assert mock.is_alive() is True
+        assert mock.last_stderr() == ""
+        await mock.close()
+        assert mock.is_alive() is False
+        await mock.start()
+        assert mock.is_alive() is True
+
+    asyncio.run(run())
+
 

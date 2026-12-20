@@ -21,6 +21,26 @@ let LABEL_ROLES: Set<String> = ["AXStaticText", "AXHeading", "AXImage"]
 
 func nowNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_REALTIME) }
 
+func safeInt(_ v: CGFloat, min lo: Int, max hi: Int) -> Int {
+    guard v.isFinite else { return lo }
+    let clamped = Swift.max(CGFloat(lo), Swift.min(CGFloat(hi), v))
+    return Int(clamped)
+}
+
+func logStderr(_ msg: String) {
+    let data = Data(msg.utf8)
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var off = 0
+        while off < raw.count {
+            let n = Darwin.write(STDERR_FILENO, base.advanced(by: off), raw.count - off)
+            if n > 0 { off += n; continue }
+            if n < 0 && errno == EINTR { continue }
+            break
+        }
+    }
+}
+
 struct DisplayInfo {
     let origin: CGPoint; let widthPts: CGFloat; let heightPts: CGFloat
     let widthPx: Int; let heightPx: Int; let scale: Double
@@ -29,9 +49,10 @@ struct DisplayInfo {
 func mainDisplayInfo() -> DisplayInfo {
     let id = CGMainDisplayID()
     let b = CGDisplayBounds(id), pxW = CGDisplayPixelsWide(id), pxH = CGDisplayPixelsHigh(id)
+    let rawScale = b.width > 0 ? Double(pxW) / Double(b.width) : 1.0
     return DisplayInfo(origin: b.origin, widthPts: max(b.width, 1), heightPts: max(b.height, 1),
                        widthPx: pxW, heightPx: pxH,
-                       scale: b.width > 0 ? Double(pxW) / Double(b.width) : 1.0)
+                       scale: rawScale.isFinite && rawScale > 0 ? rawScale : 1.0)
 }
 
 func targetSize(_ di: DisplayInfo) -> (Int, Int) {
@@ -59,16 +80,31 @@ final class State: @unchecked Sendable {
 let state = State()
 
 func sendJSON(_ obj: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    guard JSONSerialization.isValidJSONObject(obj),
+          let data = try? JSONSerialization.data(withJSONObject: obj)
+    else { return }
     var line = data; line.append(0x0A)
-    state.lock.lock(); defer { state.lock.unlock() }
-    guard let fd = state.clientFd else { return }
-    line.withUnsafeBytes { raw in
-        var off = 0
-        while off < raw.count {
-            let n = Darwin.write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
-            if n <= 0 { break }
-            off += n
+    state.lock.withLock {
+        guard let fd = state.clientFd else { return }
+        line.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            var retries = 0
+            while off < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: off), raw.count - off)
+                if n > 0 {
+                    off += n
+                    retries = 0
+                    continue
+                }
+                if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    retries += 1
+                    if retries > 500 { break }
+                    usleep(1_000)
+                    continue
+                }
+                break
+            }
         }
     }
 }
@@ -77,6 +113,11 @@ func sendError(_ code: String, _ detail: String) {
 }
 
 // MARK: - AX snapshot
+
+func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? {
+    guard let r = ref, CFGetTypeID(r) == AXUIElementGetTypeID() else { return nil }
+    return (r as! AXUIElement)
+}
 
 func axString(_ el: AXUIElement, _ attr: String) -> String? {
     var v: CFTypeRef?
@@ -101,16 +142,26 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
           CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
     else { return nil }
     var pt = CGPoint.zero; var sz = CGSize.zero
-    AXValueGetValue(p as! AXValue, .cgPoint, &pt)
-    AXValueGetValue(s as! AXValue, .cgSize, &sz)
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(s as! AXValue, .cgSize, &sz),
+          pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite,
+          sz.width >= 0, sz.height >= 0,
+          abs(pt.x) < 1e7, abs(pt.y) < 1e7, sz.width < 1e7, sz.height < 1e7
+    else { return nil }
     return CGRect(origin: pt, size: sz)
 }
 
 func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
     var v: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success
+    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success,
+          let arr = v as? [AnyObject]
     else { return nil }
-    return v as? [AXUIElement]
+    var out: [AXUIElement] = []
+    out.reserveCapacity(arr.count)
+    for item in arr {
+        if let child = asAXElement(item) { out.append(child) }
+    }
+    return out
 }
 
 struct AXSnapshot {
@@ -127,13 +178,19 @@ func axSnapshot() -> AXSnapshot {
     snap.bundle = front?.bundleIdentifier ?? ""
     guard let pid = front?.processIdentifier else { return snap }
     let appEl = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetMessagingTimeout(appEl, 0.5)
     var ref: CFTypeRef?; var window: AXUIElement?
-    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success,
-       let w = ref { window = (w as! AXUIElement) }
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success {
+        window = asAXElement(ref)
+    }
     if window == nil {
         var refs: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &refs) == .success,
-           let arr = refs as? [AXUIElement], let first = arr.first { window = first }
+           let arr = refs as? [AnyObject] {
+            for item in arr {
+                if let w = asAXElement(item) { window = w; break }
+            }
+        }
     }
     if let win = window {
         var mref: CFTypeRef?
@@ -145,7 +202,8 @@ func axSnapshot() -> AXSnapshot {
     var seenKeys: Set<String> = []
     let maxDepth = 16; let maxVisited = 1800
     func norm(_ x: CGFloat, _ base: CGFloat, _ span: CGFloat) -> Int {
-        max(0, min(1000, Int(((x - base) / span * 1000).rounded())))
+        guard span.isFinite, span > 0 else { return 0 }
+        return safeInt(((x - base) / span * 1000).rounded(), min: 0, max: 1000)
     }
     func visit(_ el: AXUIElement, _ depth: Int) {
         if depth > maxDepth || snap.elements.count >= 120 || visited > maxVisited { return }
@@ -157,6 +215,7 @@ func axSnapshot() -> AXSnapshot {
         if role == "AXSheet" || role == "AXDialog" { snap.modal = true }
         let frame = axFrame(el)
         if isSecure, let f = frame { snap.secureRects.append(f) }
+        let kids = depth < maxDepth ? axChildren(el) : nil
         if INTERACTIVE.contains(role) || LABEL_ROLES.contains(role) {
             var title = ""
             if isSecure {
@@ -165,6 +224,10 @@ func axSnapshot() -> AXSnapshot {
                     ?? axNonEmpty(el, kAXTitleAttribute as String)
                     ?? axNonEmpty(el, kAXDescriptionAttribute as String)
                     ?? "Secure Field"
+            } else if role == "AXMenuItem" {
+                title = axNonEmpty(el, kAXTitleAttribute as String)
+                    ?? axNonEmpty(el, kAXValueAttribute as String)
+                    ?? axNonEmpty(el, kAXDescriptionAttribute as String) ?? ""
             } else if LABEL_ROLES.contains(role) {
                 title = axNonEmpty(el, kAXValueAttribute as String)
                     ?? axNonEmpty(el, kAXTitleAttribute as String)
@@ -192,6 +255,18 @@ func axSnapshot() -> AXSnapshot {
                 if seenKeys.insert(dedupeKey).inserted {
                     let id = nextId; nextId += 1
                     var entry: [String: Any] = ["id": id, "role": role, "title": title]
+                    if role == "AXPopUpButton" {
+                        var expRef: CFTypeRef?
+                        var isExpanded = false
+                        if AXUIElementCopyAttributeValue(el, "AXExpanded" as CFString, &expRef) == .success,
+                           let b = expRef as? Bool, b {
+                            isExpanded = true
+                        } else if let c = kids,
+                                  c.contains(where: { axString($0, kAXRoleAttribute as String) == "AXMenu" }) {
+                            isExpanded = true
+                        }
+                        if isExpanded { entry["expanded"] = true }
+                    }
                     if let f = frame, let b = box {
                         entry["box"] = b
                         snap.map[id] = AXTarget(el: el, rect: f, role: role, title: title)
@@ -200,20 +275,20 @@ func axSnapshot() -> AXSnapshot {
                 }
             }
         }
-        if depth < maxDepth, let kids = axChildren(el) {
+        if let kids = kids {
             for k in kids {
                 if snap.elements.count >= 120 { break }
                 visit(k, depth + 1)
             }
         }
     }
-    visit(root, 0)
     if !CFEqual(root, appEl), let appKids = axChildren(appEl) {
         for k in appKids where axString(k, kAXRoleAttribute as String) == "AXMenu" {
             if snap.elements.count >= 120 { break }
             visit(k, 1)
         }
     }
+    visit(root, 0)
     return snap
 }
 
@@ -230,18 +305,19 @@ func encodeJPEG(_ image: CGImage) -> Data? {
 }
 
 func frameChanged(_ cur: UnsafePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int) -> Bool {
-    state.lock.lock()
-    let prev = state.prevPixels, pw = state.prevW, ph = state.prevH, pbpr = state.prevBpr
-    state.lock.unlock()
-    if prev == nil || pw != w || ph != h || pbpr != bpr {
+    guard w > 0, h > 0, bpr >= w * 4 else { return false }
+    let (prev, pw, ph, pbpr): ([UInt8]?, Int, Int, Int) = state.lock.withLock {
+        (state.prevPixels, state.prevW, state.prevH, state.prevBpr)
+    }
+    guard let prev = prev, pw == w, ph == h, pbpr == bpr, prev.count >= bpr * h else {
         let copy = Array(UnsafeBufferPointer(start: cur, count: bpr * h))
-        state.lock.lock()
-        state.prevPixels = copy; state.prevW = w; state.prevH = h; state.prevBpr = bpr
-        state.lock.unlock()
+        state.lock.withLock {
+            state.prevPixels = copy; state.prevW = w; state.prevH = h; state.prevBpr = bpr
+        }
         return true
     }
     var changedTiles = 0, totalTiles = 0
-    prev!.withUnsafeBufferPointer { p in
+    prev.withUnsafeBufferPointer { p in
         let tilesX = (w + 15) / 16, tilesY = (h + 15) / 16
         for ty in 0..<tilesY {
             for tx in 0..<tilesX {
@@ -264,20 +340,28 @@ func frameChanged(_ cur: UnsafePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int) -
     let changed = Double(changedTiles) / Double(max(totalTiles, 1)) > 0.015
     if changed {
         let copy = Array(UnsafeBufferPointer(start: cur, count: bpr * h))
-        state.lock.lock(); state.prevPixels = copy; state.lock.unlock()
+        state.lock.withLock { state.prevPixels = copy }
     }
     return changed
 }
 
 func emitFrame(_ bytes: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int,
                _ ptsNs: UInt64) {
+    guard w > 0, h > 0, bpr >= w * 4 else { return }
     let snap = axSnapshot(), di = mainDisplayInfo()
     var redacted = 0
     for r in snap.secureRects {
-        let x1 = max(0, Int(((r.minX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.down)))
-        let y1 = max(0, Int(((r.minY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.down)))
-        let x2 = min(w, Int(((r.maxX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.up)))
-        let y2 = min(h, Int(((r.maxY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.up)))
+        guard r.minX.isFinite, r.minY.isFinite, r.maxX.isFinite, r.maxY.isFinite,
+              di.widthPts > 0, di.heightPts > 0
+        else { continue }
+        let x1 = safeInt(((r.minX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.down),
+                         min: 0, max: w)
+        let y1 = safeInt(((r.minY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.down),
+                         min: 0, max: h)
+        let x2 = safeInt(((r.maxX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.up),
+                         min: 0, max: w)
+        let y2 = safeInt(((r.maxY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.up),
+                         min: 0, max: h)
         guard x2 > x1, y2 > y1 else { continue }
         redacted += 1
         for y in y1..<y2 {
@@ -295,9 +379,11 @@ func emitFrame(_ bytes: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: 
             | CGBitmapInfo.byteOrder32Little.rawValue),
         let image = ctx.makeImage(), let jpeg = encodeJPEG(image)
     else { sendError("encode_failed", "could not encode frame"); return }
-    state.lock.lock()
-    state.seq += 1; let seq = state.seq; state.axMap = snap.map
-    state.lock.unlock()
+    let seq: Int = state.lock.withLock {
+        state.seq += 1
+        state.axMap = snap.map
+        return state.seq
+    }
     sendJSON([
         "type": "frame", "seq": seq, "pts_ns": ptsNs, "width": w, "height": h,
         "scale": di.scale, "app": snap.app, "bundle_id": snap.bundle,
@@ -385,7 +471,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
         let bytes = base.assumingMemoryBound(to: UInt8.self)
         guard frameChanged(bytes, w, h, bpr) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsNs = pts.isValid ? UInt64(CMTimeGetSeconds(pts) * 1e9) : nowNs()
+        let ptsSec = pts.isValid ? CMTimeGetSeconds(pts) : -1.0
+        let ptsNs = (ptsSec.isFinite && ptsSec >= 0 && ptsSec < 1e9)
+            ? UInt64(ptsSec * 1e9) : nowNs()
         emitFrame(bytes, w, h, bpr, ptsNs)
     }
 
@@ -567,7 +655,9 @@ final class HudOverlay {
         }
     }
 
-    private func toAppKitRect(_ rect: CGRect) -> CGRect {
+    private func toAppKitRect(_ rect: CGRect) -> CGRect? {
+        guard rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite
+        else { return nil }
         let di = mainDisplayInfo()
         let pad: CGFloat = 4.0
         let rawX = rect.minX - di.origin.x
@@ -605,7 +695,7 @@ final class HudOverlay {
                                style: String, durationMs: Int) {
         let created = prepare()
         guard let v = view else { return }
-        v.actionRect = rect.map { toAppKitRect($0) }
+        v.actionRect = rect.flatMap { toAppKitRect($0) }
         v.actionCrosshair = crosshair
         v.actionLabel = label
         v.actionStyle = style
@@ -760,6 +850,7 @@ func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
 }
 
 func postClick(_ pt: CGPoint, clicks: Int) {
+    guard pt.x.isFinite, pt.y.isFinite else { return }
     let count = max(clicks, 1)
     let now = nowNs()
     let needsSameSpotGuard: Bool = state.lock.withLock {
@@ -784,14 +875,14 @@ func postClick(_ pt: CGPoint, clicks: Int) {
             down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             down.post(tap: .cghidEventTap)
         }
-        usleep(6_000)
+        usleep(10_000)
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
                             mouseCursorPosition: pt, mouseButton: .left) {
             up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             up.post(tap: .cghidEventTap)
         }
         if i < count {
-            usleep(6_000)
+            usleep(8_000)
         }
     }
     let doneNs = nowNs()
@@ -799,7 +890,7 @@ func postClick(_ pt: CGPoint, clicks: Int) {
         state.lastClickPt = pt
         state.lastClickNs = doneNs
     }
-    usleep(6_000)
+    usleep(8_000)
 }
 
 func postKey(_ key: String, flags: CGEventFlags) -> Bool {
@@ -851,10 +942,19 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
     switch op {
     case "CLICK_AX", "DBLCLICK_AX":
         guard let id = action["id"] as? Int else { return "missing id" }
-        state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
+        let entry: AXTarget? = state.lock.withLock { state.axMap[id] }
         guard let target = entry else { return "unknown_ax_id:\(id)" }
         let liveRect = resolveClickRect(target)
+        if target.role == "AXPopUpButton", liveRect.width < 2 || liveRect.height < 2 {
+            _ = AXUIElementSetMessagingTimeout(target.el, 0.25)
+            _ = AXUIElementPerformAction(target.el, kAXPressAction as CFString)
+            usleep(35_000)
+            return nil
+        }
         postClick(CGPoint(x: liveRect.midX, y: liveRect.midY), clicks: op == "DBLCLICK_AX" ? 2 : 1)
+        if target.role == "AXPopUpButton" {
+            usleep(35_000)
+        }
         return nil
     case "CLICK_XY":
         guard let x = action["x"] as? Int, let y = action["y"] as? Int else { return "missing x/y" }
@@ -923,11 +1023,11 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
 
 func focusedElementRect() -> (CGRect, Bool)? {
     let sys = AXUIElementCreateSystemWide()
+    _ = AXUIElementSetMessagingTimeout(sys, 0.25)
     var ref: CFTypeRef?
     guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
-          let elRef = ref, CFGetTypeID(elRef) == AXUIElementGetTypeID()
+          let el = asAXElement(ref)
     else { return nil }
-    let el = elRef as! AXUIElement
     let role = axString(el, kAXRoleAttribute as String)
     let subrole = axString(el, kAXSubroleAttribute as String)
     let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
@@ -1036,8 +1136,7 @@ func handleExec(_ msg: [String: Any]) {
     if dryRun {
         // Dry-run invariant: NEVER post OS events. Log the synthetic event only.
         if showHud { showHudForAction(op, action, dryRun: true, customLabel: hudLabel) }
-        FileHandle.standardError.write(
-            "[dry-run] exec \(op) \(action)\n".data(using: .utf8)!)
+        logStderr("[dry-run] exec \(op) \(action)\n")
         ack(true, "dry_run"); return
     }
     if showHud { showHudForAction(op, action, dryRun: false, customLabel: hudLabel) }
@@ -1112,9 +1211,7 @@ func startEscTap() {
     guard let tap = CGEvent.tapCreate(
         tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
         eventsOfInterest: mask, callback: callback, userInfo: nil) else {
-        FileHandle.standardError.write(
-            "[bridge] esc-esc event tap unavailable (accessibility permission?)\n"
-                .data(using: .utf8)!)
+        logStderr("[bridge] esc-esc event tap unavailable (accessibility permission?)\n")
         return
     }
     guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return }
@@ -1149,11 +1246,12 @@ func startServer(_ path: String) {
         while true {
             let cfd = accept(fd, nil, nil)
             if cfd < 0 { continue }
-            state.lock.lock(); state.clientFd = cfd; state.lock.unlock()
+            state.lock.withLock { state.clientFd = cfd }
             var buf = [UInt8](repeating: 0, count: 65536)
             var pending = Data()
             while true {
                 let n = read(cfd, &buf, buf.count)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 pending.append(contentsOf: buf[0..<n])
                 while let idx = pending.firstIndex(of: 0x0A) {
@@ -1163,7 +1261,7 @@ func startServer(_ path: String) {
                         as? [String: Any] { handleMessage(obj) }
                 }
             }
-            state.lock.lock(); if state.clientFd == cfd { state.clientFd = nil }; state.lock.unlock()
+            state.lock.withLock { if state.clientFd == cfd { state.clientFd = nil } }
             close(cfd)
         }
     }.start()
@@ -1182,12 +1280,11 @@ signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
 if args.contains("--doctor") { printDoctorAndExit() }
 guard let socketIdx = args.firstIndex(of: "--socket"), socketIdx + 1 < args.count else {
-    FileHandle.standardError.write(
-        "usage: macos_bridge --doctor | --socket <path> [--hud]\n".data(using: .utf8)!)
+    logStderr("usage: macos_bridge --doctor | --socket <path> [--hud]\n")
     exit(2)
 }
 let hudDefault = args.contains("--hud")
-state.lock.lock(); state.hudDefault = hudDefault; state.lock.unlock()
+state.lock.withLock { state.hudDefault = hudDefault }
 
 let app = NSApplication.shared
 _ = app.setActivationPolicy(.accessory)
@@ -1212,8 +1309,6 @@ if CGPreflightScreenCaptureAccess() {
         }
     }
 } else {
-    FileHandle.standardError.write(
-        "[bridge] screen recording permission not granted; capture disabled\n"
-            .data(using: .utf8)!)
+    logStderr("[bridge] screen recording permission not granted; capture disabled\n")
 }
 app.run()
