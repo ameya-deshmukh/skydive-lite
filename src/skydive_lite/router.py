@@ -25,10 +25,16 @@ from .safety import (
 
 # Local regexes mirror fanout.RISK_TASK_RE and planner._VISUAL_TASK_RE / _HISTORY_ERR_RE
 # without importing planner/fanout to avoid circular imports (planner -> router).
+_NEGATED_CLAUSE_RE = re.compile(r"(?i)\b(?:do\s+not|don't|never|without)\s+[^.;,)]+")
 RISK_TASK_RE = re.compile(
     r"(?i)(delete|remove|erase|trash|pay|payment|checkout|purchase|submit|send"
     r"|password|secret|overwrite|format)"
 )
+
+
+def _is_risk_task(task: str) -> bool:
+    stripped = _NEGATED_CLAUSE_RE.sub(" ", task or "")
+    return bool(RISK_TASK_RE.search(stripped))
 _VISUAL_TASK_RE = re.compile(
     r"(?i)\b(canvas|triangle|circle|square|rectangle|shape|icon|image|color|colou?red|"
     r"green|red|blue|yellow|orange|purple|draw|pixel|chart|graph|logo|visual)\b"
@@ -459,7 +465,7 @@ def decide_route(
         or frame_dict.get("focused_role") == "AXSecureTextField"
         or any(_is_secure_element(el) for el in elements)
     )
-    is_risk_task = bool(RISK_TASK_RE.search(task or ""))
+    is_risk_task = _is_risk_task(task or "")
     is_visual_task = bool(_VISUAL_TASK_RE.search(task or ""))
 
     error_count = sum(1 for h in history if _HISTORY_ERR_RE.search(str(h)))

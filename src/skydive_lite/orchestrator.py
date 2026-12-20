@@ -237,7 +237,10 @@ class Orchestrator:
         return None
 
     async def _watch_interrupt(
-        self, queue: asyncio.Queue[dict[str, Any]], base_frame: dict[str, Any]
+        self,
+        queue: asyncio.Queue[dict[str, Any]],
+        base_frame: dict[str, Any],
+        allow_app_switch: list[bool] | None = None,
     ) -> dict[str, Any]:
         base_modal = bool(base_frame.get("modal_open", False))
         base_app = (base_frame.get("app"), base_frame.get("bundle_id"))
@@ -250,8 +253,10 @@ class Orchestrator:
                 ev_seq = ev.get("seq")
                 if isinstance(base_seq, int) and isinstance(ev_seq, int) and ev_seq < base_seq:
                     continue
-                if (bool(ev.get("modal_open", False)) != base_modal
-                        or (ev.get("app"), ev.get("bundle_id")) != base_app):
+                modal_changed = bool(ev.get("modal_open", False)) != base_modal
+                app_changed = (ev.get("app"), ev.get("bundle_id")) != base_app
+                app_ok = bool(allow_app_switch and allow_app_switch[0])
+                if modal_changed or (app_changed and not app_ok):
                     return ev
 
     @staticmethod
@@ -686,8 +691,11 @@ class Orchestrator:
                 fanout_info: dict[str, Any] | None = None
                 fk, fm = 1, None
                 watch_task: asyncio.Task[dict[str, Any]] | None = None
+                allow_app_switch = [False]
                 if sub_q is not None:
-                    watch_task = asyncio.create_task(self._watch_interrupt(sub_q, frame))
+                    watch_task = asyncio.create_task(
+                        self._watch_interrupt(sub_q, frame, allow_app_switch)
+                    )
                 cancel_task: asyncio.Task[bool] = asyncio.create_task(self._cancel_event.wait())
                 fan_task: asyncio.Task[Any] | None = None
                 next_task: asyncio.Task[Action] | None = None
@@ -833,6 +841,8 @@ class Orchestrator:
                                 "dry_run": self.dry_run, **route_meta,
                             })
                             break
+                        if action.op == "FOCUS":
+                            allow_app_switch[0] = True
                         rec, ack = await self._dispatch(
                             action, frame, t0_trigger_ns, t2_obs_ms,
                             gen_id=epoch_gen_id, fanout_k=fk, fanout_mode=fm,

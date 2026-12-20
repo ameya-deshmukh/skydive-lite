@@ -490,7 +490,7 @@ class Planner:
         *,
         model: str | None = None,
         wire_mode: str | None = None,
-        max_tokens: int = 64,
+        max_tokens: int = 96,
         temperature: float = 0.0,
     ) -> PlannerStream:
         resolved = self.resolve_model(model) if model else self.model
@@ -684,7 +684,7 @@ class Planner:
         ]
         try:
             text, _ = await self._complete_text(
-                self.vision_model, messages, max_tokens=4, temperature=0.0)
+                self.vision_model, messages, max_tokens=64, temperature=0.0)
         except PlannerError:
             return "CONFIRM"
         tokens = text.strip().upper().split()
@@ -708,10 +708,14 @@ class Planner:
         ]
         try:
             text, _ = await self._complete_text(
-                self.vision_model, messages, max_tokens=4, temperature=0.0)
+                self.vision_model, messages, max_tokens=64, temperature=0.0)
         except PlannerError:
             return "ASK"  # fail safe
-        first = text.strip().split()[-1].strip(".:,") if text.strip() else ""
+        cleaned = text.strip()
+        first = cleaned.split()[-1].strip(".:,") if cleaned else ""
         if first in {"0", "1", "2", "ASK"}:
             return first
+        m = re.search(r"\b(ASK|[012])\b", cleaned)
+        if m is not None:
+            return m.group(1)
         return "ASK"

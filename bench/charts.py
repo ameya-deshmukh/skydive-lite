@@ -251,7 +251,11 @@ def summarize_configs(records: Sequence[dict[str, Any]]) -> list[ConfigSummary]:
             t5 = None if r.get("error") else _num(r.get("t5_action_ms"))
             if t5 is not None and t5 >= 0:
                 t4 = _num(r.get("t4_ttft_ms"))
-                eff_t5 = (t4 + t5) if (t4 is not None and t4 > t5) else t5
+                eff_t5 = (
+                    (t4 + t5)
+                    if (r.get("task_id") != "A" and t4 is not None and t4 > t5)
+                    else t5
+                )
                 lats.append(eff_t5)
                 prev = 0.0
                 for key, _, _ in STAGES:
@@ -362,7 +366,7 @@ def _stage_breakdown_label(
 
 def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
     """Render six-clock Latency Waterfall SVG with 500ms target and stage breakdowns."""
-    w, pl, pr, top, rh = 1120, 248, 326, 82, 66
+    w, pl, pr, top, rh = 1180, 248, 380, 82, 66
     pw, h = w - pl - pr, max(240, top + max(1, len(summaries)) * rh + 82)
     has_sys1 = any("system1" in s.config or "mlx" in s.config for s in summaries)
     title = (
@@ -505,13 +509,25 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
             det += f" | Sys1 {s.system1_hit_pct:.0f}%"
         if s.asr_p50_ms is not None:
             det += f" | ASR {s.asr_p50_ms:.0f}ms"
-        est_w = min(380.0, max(len(s.config), len(det)) * 6.3)
-        anc = "end" if x > pl + pw * 0.62 else "start"
+        est_w = max(len(s.config), len(det)) * 6.5
+        if x + 14.0 + est_w > w - 18.0 and x - 14.0 - est_w >= pl + 4.0:
+            anc = "end"
+        elif x > pl + pw * 0.58:
+            anc = "end"
+        else:
+            anc = "start"
         dx = -14.0 if anc == "end" else 14.0
         lx = x + dx
+        if anc == "start" and lx + est_w > w - 18.0:
+            lx = max(pl + 8.0, w - 18.0 - est_w)
+        elif anc == "end" and lx - est_w < pl + 4.0:
+            lx = min(w - 18.0, pl + 4.0 + est_w)
         x_lo, x_hi = (lx - est_w, lx) if anc == "end" else (lx, lx + est_w)
         base_ly = max(min_ly, min(max_ly, y + (-10.0 if y > pt + 56 else 18.0)))
-        offsets = (0.0, 38.0, -38.0, 76.0, -76.0, 114.0, -114.0, 152.0, -152.0, 190.0, -190.0)
+        offsets = (
+            0.0, 38.0, -38.0, 76.0, -76.0, 114.0, -114.0,
+            152.0, -152.0, 190.0, -190.0, 228.0, -228.0, 266.0, -266.0,
+        )
         best_ly, best_gap = base_ly, -1.0
         for off in offsets:
             cand = max(min_ly, min(max_ly, base_ly + off))
@@ -552,7 +568,7 @@ def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
     )
     title = "Skydive-Lite — Suite C Real Native macOS Apps (R1–R10)"
     sub = f"{mode_prefix}Per-app median t5_action_ms across configs + honest Pass/Safety/Error badges"  # noqa: E501
-    w, pl, pr, top = 1120, 178, 224, 86
+    w, pl, pr, top = 1180, 178, 265, 86
     pw = w - pl - pr
     if not tasks:
         return _svg(w, 240, title, sub, [_el("text", "No Suite C (R1–R10) records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501

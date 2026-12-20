@@ -1,8 +1,9 @@
-.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench real-bench-dry real-bench-live voice-dry charts dashboard wheel clean
+.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench real-bench-dry real-bench-live voice-dry report charts dashboard demo wheel clean
 
-MODEL ?= ultrafast
+MODEL ?= adaptive
 FANOUT ?= auto
 BENCH_SUITE ?= b
+RESULTS_DIR ?= benchmarks/results/live_v05
 LINUX_TEST_FILTER := not (test_bridge_binary_exists_and_executable or test_bridge_doctor_cli_outputs_valid_json or test_socket_ or test_cli_doctor_exits_zero_with_json or (test_scenario_passes_end_to_end and T8) or test_asr_stub_transcript_is_deterministic)
 
 .DEFAULT_GOAL := help
@@ -48,11 +49,26 @@ real-bench-live: ## Run Suite C live real-macOS-app benchmark (R1-R10) with HUD 
 voice-dry: ## Run local voice-to-action CLI dry-run smoke test via mock bridge
 	uv run skydive-lite voice --wav bench/fixtures/t8_dark_mode.wav --dry-run --mock-bridge --pretty
 
-charts: ## Regenerate benchmark SVG charts from raw JSONL results
-	uv run python -m bench.charts benchmarks/results --out-dir benchmarks/charts
+report: ## Regenerate BENCHMARKS.md from $(RESULTS_DIR)
+	uv run python -m bench.report $(RESULTS_DIR) --out BENCHMARKS.md
+
+charts: ## Regenerate benchmark SVG charts from $(RESULTS_DIR)
+	uv run python -m bench.charts $(RESULTS_DIR) --out-dir benchmarks/charts
 
 dashboard: ## Regenerate interactive single-file benchmark dashboard at docs/index.html
-	uv run python -m bench.dashboard benchmarks/results --out docs/index.html
+	uv run python -m bench.dashboard $(RESULTS_DIR) --out docs/index.html
+
+demo: ## Print copy-pasteable live hackathon demo commands (see docs/DEMO_SCRIPT.md)
+	@echo "=== Skydive-Lite Live Hackathon Demo (4-5 min) ==="
+	@echo "1. Doctor check:"
+	@echo "   uv run skydive-lite doctor"
+	@echo "2. Sub-60ms Local MLX System-1 (Suite A, $$0.00/task):"
+	@echo "   uv run --with mlx-lm skydive-lite bench --suite a --trials 5 --live --hud --pretty --system1 mlx --system1-adapter /tmp/s1_adapter"
+	@echo "3. Live Real-App Pipeline + Safety (Safari CRM + Vault BGRA Blackout + Terminal rm -rf + Voice):"
+	@echo "   uv run --with mlx-lm skydive-lite real-bench --live --tasks R4,R6,R8,R9,R10 --trials 1 --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter --hud --pretty"
+	@echo "4. Live Ad-Hoc Voice-to-Action (warm whisper-server + HUD):"
+	@echo "   uv run --with mlx-lm skydive-lite voice --live --hud --pretty --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter"
+	@echo "Full script & pacing: docs/DEMO_SCRIPT.md"
 
 wheel: ## Build distributable wheel (bundles native/macos_bridge.swift)
 	uv build --wheel

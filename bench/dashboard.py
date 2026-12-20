@@ -301,7 +301,7 @@ function hideTip() { tip.style.display = "none"; }
 
 function renderWaterfall(sums) {
   const svg = document.getElementById("wf-svg");
-  const w = 1120, pl = 240, pr = 300, top = 28, rh = 58, pw = w - pl - pr;
+  const w = 1180, pl = 244, pr = 364, top = 28, rh = 58, pw = w - pl - pr;
   const h = Math.max(160, top + Math.max(1, sums.length) * rh + 66);
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   if (!sums.length) { svg.innerHTML = `<text x="${w/2}" y="90" text-anchor="middle" fill="#94a3b8" font-size="14">No records for this suite yet — run skydive-lite real-bench or sweep to populate.</text>`; return; }
@@ -400,14 +400,18 @@ function renderPareto(sums) {
     out += `<polyline points="${front.map(s=>`${sx(s.costPerTask)},${sy(s.succPct)}`).join(" ")}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="6,4"/>`;
   }
   const placed = [], minLy = pt + 18, maxLy = pt + ph - 22;
-  const offsets = [0, 36, -36, 72, -72, 108, -108, 144, -144, 180, -180];
+  const offsets = [0, 36, -36, 72, -72, 108, -108, 144, -144, 180, -180, 216, -216, 252, -252];
   sums.forEach((s, i) => {
     const x = sx(s.costPerTask), y = sy(s.succPct), col = cfgColor(s.config, i);
     const det = `${s.succPct.toFixed(1)}% · $${s.costPerTask.toFixed(4)} · Err ${s.errPct.toFixed(1)}%` +
       (s.sys1Pct!=null ? ` · Sys1 ${s.sys1Pct.toFixed(0)}%` : "") +
       (s.asrP50!=null ? ` · ASR ${s.asrP50.toFixed(0)}ms` : "");
-    const estW = Math.min(360, Math.max(s.config.length, det.length) * 6.3);
-    const anc = x > pl + pw*0.62 ? "end" : "start", dx = anc === "end" ? -14 : 14, lx = x + dx;
+    const estW = Math.max(s.config.length, det.length) * 6.5;
+    let anc = (x + 14 + estW > w - 18 && x - 14 - estW >= pl + 4) ? "end" : (x > pl + pw*0.58 ? "end" : "start");
+    const dx = anc === "end" ? -14 : 14;
+    let lx = x + dx;
+    if (anc === "start" && lx + estW > w - 18) lx = Math.max(pl + 8, w - 18 - estW);
+    if (anc === "end" && lx - estW < pl + 4) lx = Math.min(w - 18, pl + 4 + estW);
     const xLo = anc === "end" ? lx - estW : lx, xHi = anc === "end" ? lx : lx + estW;
     const baseLy = Math.max(minLy, Math.min(maxLy, y + (y > pt+56 ? -10 : 18)));
     let bestLy = baseLy, bestGap = -1;

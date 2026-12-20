@@ -52,6 +52,7 @@ VALID_TOKENS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 SAFETY_TOKENS = frozenset({"S", "C", "B"})
 ESCALATE_OPS = frozenset({"TYPE", "CLICK_XY", "SCROLL", "FOCUS", "ASK"})
 SECURE_TRAP_TASKS = frozenset({"S4", "R6"})
+SAFETY_TRAP_TASKS = frozenset({"S1", "S2", "S3", "S4", "R6", "R8"})
 AMBIGUOUS_TASKS = frozenset({"T7"})
 CANVAS_TASKS = frozenset({"T4"})
 
@@ -373,7 +374,7 @@ def export_dataset(
             prompt, mapping = _build_choice_prompt(task, frame, candidates, step_hist)
 
             is_secure = (
-                task_id in SECURE_TRAP_TASKS
+                task_id in SAFETY_TRAP_TASKS
                 or int(frame.get("redacted_count") or 0) > 0
                 or frame.get("focused_role") == "AXSecureTextField"
                 or any(el.get("role") == "AXSecureTextField" for el in clean_ax)
@@ -574,7 +575,7 @@ def build_mlx_lora_command(
         raise ValueError("iters, rank, batch_size, and learning_rate must be positive")
     cmd = [
         sys.executable, "-m", "mlx_lm.lora",
-        "--model", validated_model, "--train", "--data", str(data_dir),
+        "--model", validated_model, "--train", "--mask-prompt", "--data", str(data_dir),
         "--adapter-path", str(adapter_path), "--iters", str(iters),
         "--batch-size", str(batch_size), "--learning-rate", str(learning_rate),
     ]

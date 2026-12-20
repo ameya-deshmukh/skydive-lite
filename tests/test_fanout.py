@@ -295,8 +295,8 @@ def test_disagreement_filters_invalid_ax_then_verifier_tiebreak():
     assert stream.result.candidates == {
         0: "CLICK_AX 99", 1: "CLICK_AX 7", 2: "CLICK_XY 500 300"}
     tb = [p for p in captured if p["model"] == MODEL_GLM]
-    assert len(tb) == 1  # exactly one 1-token verifier call
-    assert tb[0]["max_tokens"] == 4
+    assert len(tb) == 1  # exactly one short verifier call
+    assert tb[0]["max_tokens"] <= 64
     assert leaks == []
 
 

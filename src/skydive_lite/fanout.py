@@ -30,10 +30,16 @@ SLOT_SUFFIXES = (
     "irreversible, emit ASK instead of acting.",
 )
 
+_NEGATED_CLAUSE_RE = re.compile(r"(?i)\b(?:do\s+not|don't|never|without)\s+[^.;,)]+")
 RISK_TASK_RE = re.compile(
     r"(?i)(delete|remove|erase|trash|pay|payment|checkout|purchase|submit|send"
     r"|password|secret|overwrite|format)"
 )
+_NON_INTERACTIVE_ROLES = frozenset({"AXStaticText", "AXHeading", "AXImage", "AXGroup", "AXTab"})
+
+
+def _is_risk_task(task: str) -> bool:
+    return bool(RISK_TASK_RE.search(_NEGATED_CLAUSE_RE.sub(" ", task or "")))
 VISUAL_TASK_RE = re.compile(r"(?i)(canvas|triangle|circle|square|shape|colou?red)")
 
 QUORUM_RADIUS_PX = 24
@@ -64,11 +70,14 @@ def choose_k(
             or (frame or {}).get("redacted_count")
             or any(el.get("role") == "AXSecureTextField" for el in elements)):
         return 3
-    titles = [t for t in (str(el.get("title") or el.get("label") or "")
-                          for el in elements) if t]
+    titles = [
+        t for el in elements
+        if el.get("role") not in _NON_INTERACTIVE_ROLES
+        and (t := str(el.get("title") or el.get("label") or ""))
+    ]
     if len(titles) != len(set(titles)):  # duplicate button labels (e.g. two "Export")
         return 3
-    if RISK_TASK_RE.search(task or ""):
+    if _is_risk_task(task or ""):
         return 3
     if not elements or VISUAL_TASK_RE.search(task or ""):
         return 3  # visual-only grounding with no usable AX match
@@ -207,7 +216,7 @@ class FanoutEngine:
 
     def _needs_cautious_slot(self, candidate: Action, collected: dict[int, Action]) -> bool:
         return 2 not in collected and (
-            self.ctx.modal_open or bool(RISK_TASK_RE.search(self.task or ""))
+            self.ctx.modal_open or _is_risk_task(self.task or "")
             or _needs_tier2(candidate, self.ctx)
         )
 
