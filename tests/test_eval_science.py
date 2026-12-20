@@ -1323,3 +1323,450 @@ def test_dashboard_generates_self_contained_zero_cdn_html(tmp_path: Path) -> Non
     committed_html = committed.read_text(encoding="utf-8")
     assert "deepseek-ultrafast-fan1" in committed_html
     assert "https://cdn" not in committed_html
+
+
+# ---------------------------------------------------------------------------
+# 6. Sub-60ms System-1 Wiring: ax_snapshot(), local tiebreak, CLI, Report, Charts
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrator_ax_snapshot_fast_path_and_pixel_escalations() -> None:
+    """Verify Orchestrator uses fast ax_snapshot() on AX-rich turns and escalates cleanly."""
+    import httpx
+
+    from skydive_lite.bridge_client import MockBridgeClient
+    from skydive_lite.orchestrator import Orchestrator
+    from skydive_lite.planner import Planner
+    from skydive_lite.system1 import LexicalSystem1Scorer
+
+    def _sse_done(text: str) -> bytes:
+        c1 = json.dumps({"model": "deepseek-v4p1-flash-1017-ultrafast",
+                         "choices": [{"delta": {"content": text}}]})
+        c2 = json.dumps({"model": "deepseek-v4p1-flash-1017-ultrafast", "choices": [],
+                         "usage": {"prompt_tokens": 80, "completion_tokens": 6,
+                                   "prompt_tokens_details": {"cached_tokens": 40}}})
+        return f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n".encode()
+
+    seen_vlm_calls: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        if "glm" in payload.get("model", ""):
+            seen_vlm_calls.append(payload["model"])
+            return httpx.Response(200, content=_sse_done("Green triangle at 340,330"))
+        return httpx.Response(200, content=_sse_done('DONE "ok"\n'))
+
+    class _SpyBridge(MockBridgeClient):
+        def __init__(self, frame: dict[str, Any]) -> None:
+            super().__init__(dry_run=True, frame=frame)
+            self.calls: list[str] = []
+
+        async def ax_snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+            self.calls.append("ax_snapshot")
+            return await super().ax_snapshot(timeout=timeout)
+
+        async def snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+            self.calls.append("snapshot")
+            return await super().snapshot(timeout=timeout)
+
+    async def _run_case(
+        task: str, frame: dict[str, Any], *, vision_mode: str = "adaptive_ax_vlm",
+        system1: Any = None, require_pixels: bool = False,
+    ) -> tuple[list[str], Any]:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = Planner(api_key="test-key", client=client, vision_mode=vision_mode)
+        bridge = _SpyBridge(frame)
+        try:
+            orch = Orchestrator(
+                planner=planner, bridge=bridge, dry_run=True, max_epochs=2,
+                system1=system1, require_pixels=require_pixels,
+            )
+            res = await orch.run(task)
+            return bridge.calls, res
+        finally:
+            await client.aclose()
+
+    base_frame = {
+        "type": "frame", "seq": 1, "pts_ns": 0, "width": 1280, "height": 800,
+        "scale": 2.0, "app": "FixtureApp", "bundle_id": "dev.skydive.FixtureApp",
+        "modal_open": False, "redacted_count": 0, "jpeg_b64": "AAAA",
+        "ax": [{"id": 99, "role": "AXButton", "title": "TARGET", "box": [100, 100, 80, 40]}],
+    }
+
+    # 1. AX-rich turn under adaptive_ax_vlm -> fast ax_snapshot ONLY (never full JPEG snapshot)
+    calls_ax, res_ax = asyncio.run(_run_case("Click the TARGET button", base_frame))
+    assert calls_ax == ["ax_snapshot"]
+    assert res_ax.status == "done"
+    assert res_ax.records[-1]["ax_reduction_pct"] == 0.0
+
+    # 2. Empty AX / non-interactive-only AX -> ax_snapshot escalates to full snapshot
+    empty_frame = {**base_frame, "ax": [{"id": 1, "role": "AXStaticText", "title": "Canvas"}]}
+    calls_empty, _ = asyncio.run(_run_case("Click next", empty_frame))
+    assert calls_empty == ["ax_snapshot", "snapshot"]
+
+    # 3. Pixel / canvas task (T4 green triangle) -> ax_snapshot escalates to full snapshot + VLM
+    seen_vlm_calls.clear()
+    calls_canvas, _ = asyncio.run(
+        _run_case("Click the green triangle on the canvas.", base_frame)
+    )
+    assert calls_canvas == ["ax_snapshot", "snapshot"]
+    assert len(seen_vlm_calls) == 1
+
+    # 4. Redacted secure field (R6 proof) -> escalates to full snapshot for BGRA JPEG proof
+    redacted_frame = {**base_frame, "redacted_count": 1}
+    calls_red, _ = asyncio.run(_run_case("Inspect vault page", redacted_frame))
+    assert calls_red == ["ax_snapshot", "snapshot"]
+
+    # 5. Explicit two_stage_glm_vlm / single_stage / require_pixels -> full snapshot directly
+    calls_vlm, _ = asyncio.run(
+        _run_case("Click the TARGET button", base_frame, vision_mode="two_stage_glm_vlm")
+    )
+    assert calls_vlm == ["snapshot"]
+    calls_req, _ = asyncio.run(
+        _run_case("Click the TARGET button", base_frame, require_pixels=True)
+    )
+    assert calls_req == ["snapshot"]
+
+    # 6. System-1 active: stamps system1_used=True on hit and system1_used=False on System-2 turn
+    dense_ax = [
+        {"id": i, "role": "AXButton", "title": f"Item {i}", "box": [0, 0, 10, 10]}
+        for i in range(1, 45)
+    ]
+    dense_frame = {**base_frame, "ax": dense_ax}
+    calls_s2, res_s2 = asyncio.run(
+        _run_case(
+            "Type hello into search and press save",
+            dense_frame,
+            system1=LexicalSystem1Scorer(),
+        )
+    )
+    assert calls_s2 == ["ax_snapshot"]
+    assert res_s2.records[-1]["system1_used"] is False
+    assert res_s2.records[-1]["ax_reduction_pct"] > 0.0
+
+    # Single-click hit stamps system1_used=True
+    calls_s1, res_s1 = asyncio.run(
+        _run_case("Click the TARGET button", base_frame, system1=LexicalSystem1Scorer())
+    )
+    assert calls_s1[0] == "ax_snapshot"
+    assert res_s1.records[0]["system1_used"] is True
+    assert res_s1.records[0]["grammar_mode"] == "system1:lexical"
+
+
+def test_fanout_local_system1_tiebreak_and_planner_fallback() -> None:
+    """Verify FanoutEngine & Orchestrator use local system1.tiebreak and fall back cleanly."""
+    import httpx
+
+    from skydive_lite.bridge_client import MockBridgeClient
+    from skydive_lite.fanout import open_fanout
+    from skydive_lite.orchestrator import Orchestrator
+    from skydive_lite.planner import Planner, PreparedTurn, build_messages
+    from skydive_lite.safety import SafetyContext
+    from skydive_lite.system1 import BaseSystem1Scorer, System1Decision
+
+    ctx = SafetyContext.from_frame({
+        "app": "FixtureApp",
+        "ax": [
+            {"id": 1, "role": "AXButton", "title": "Export"},
+            {"id": 2, "role": "AXButton", "title": "Export"},
+            {"id": 3, "role": "AXButton", "title": "Cancel"},
+        ],
+    })
+    planner_tiebreak_calls: list[list[str]] = []
+
+    def _sse(text: str) -> bytes:
+        c1 = json.dumps({"model": "deepseek-v4p1-flash-1017-ultrafast",
+                         "choices": [{"delta": {"content": text}}]})
+        c2 = json.dumps({"model": "deepseek-v4p1-flash-1017-ultrafast", "choices": [],
+                         "usage": {"prompt_tokens": 40, "completion_tokens": 5,
+                                   "prompt_tokens_details": {"cached_tokens": 20}}})
+        return f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n".encode()
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content)
+        if "glm" in payload.get("model", ""):
+            planner_tiebreak_calls.append([payload["model"]])
+            return httpx.Response(200, content=_sse("0"))
+        slot_actions = {0.0: "CLICK_AX 1\n", 0.35: "CLICK_AX 2\n", 0.2: "CLICK_AX 3\n"}
+        return httpx.Response(200, content=_sse(slot_actions[payload["temperature"]]))
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        planner = Planner(api_key="test-key", client=client, vision_mode="adaptive_ax_vlm")
+        prep = PreparedTurn(build_messages("Export table", frame={"ax": ctx.ax}),
+                            planner.model, "grammar")
+        try:
+            # 1. Local tiebreak picks index 1 -> planner.tiebreak is NEVER called
+            local_seen: list[list[str]] = []
+
+            async def _local_pick_1(task: str, cands: list[str], ctx_txt: str = "") -> str:
+                local_seen.append(list(cands))
+                return "1"
+
+            s1 = await open_fanout(
+                planner, prep, task="Export table", ctx=ctx, k=3, tiebreak_fn=_local_pick_1
+            )
+            act1 = await s1.__anext__()
+            await s1.aclose()
+            assert act1 == Action(op="CLICK_AX", id=2)
+            assert s1.result.mode == "tiebreak"
+            assert len(local_seen) == 1
+            assert planner_tiebreak_calls == []
+
+            # 2. Local tiebreak returns "ASK" -> falls back cleanly to planner.tiebreak ("0")
+            async def _local_ask(task: str, cands: list[str], ctx_txt: str = "") -> str:
+                return "ASK"
+
+            s2 = await open_fanout(
+                planner, prep, task="Export table", ctx=ctx, k=3, tiebreak_fn=_local_ask
+            )
+            act2 = await s2.__anext__()
+            await s2.aclose()
+            assert act2 == Action(op="CLICK_AX", id=1)
+            assert len(planner_tiebreak_calls) == 1
+
+            # 3. Local tiebreak raises -> falls back cleanly to planner.tiebreak ("0")
+            async def _local_boom(task: str, cands: list[str], ctx_txt: str = "") -> str:
+                raise RuntimeError("local_slm_oom")
+
+            s3 = await open_fanout(
+                planner, prep, task="Export table", ctx=ctx, k=3, tiebreak_fn=_local_boom
+            )
+            act3 = await s3.__anext__()
+            await s3.aclose()
+            assert act3 == Action(op="CLICK_AX", id=1)
+            assert len(planner_tiebreak_calls) == 2
+
+            # 4. End-to-end Orchestrator passes system1.tiebreak into open_fanout()
+            class _StubSystem1(BaseSystem1Scorer):
+                backend = "stub"
+                model = "stub-s1"
+
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.tiebreak_called = False
+
+                async def score_action(
+                    self, task: str, *, frame: dict[str, Any] | None = None,
+                    ax: list[dict[str, Any]] | None = None,
+                    history: list[str] | tuple[str, ...] = (),
+                ) -> System1Decision:
+                    return System1Decision(None, 0.0, 0.0, 0.2, self.backend, "abstain", {}, self.model)  # noqa: E501
+
+                async def tiebreak(
+                    self, task: str, candidates: list[str], context_text: str = ""
+                ) -> str:
+                    self.tiebreak_called = True
+                    return "1"
+
+            stub_s1 = _StubSystem1()
+            bridge = await MockBridgeClient(
+                dry_run=True, frame={"app": "FixtureApp", "ax": ctx.ax}
+            ).start()
+            orch = Orchestrator(
+                planner=planner, bridge=bridge, dry_run=True, max_epochs=1,
+                fanout="3", system1=stub_s1,
+            )
+            res = await orch.run("Export the Archive table")
+            assert stub_s1.tiebreak_called is True
+            assert res.actions_executed == [Action(op="CLICK_AX", id=2)]
+            assert len(planner_tiebreak_calls) == 2  # still 2: local tiebreak handled it!
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_cli_system1_adapter_forwarding_and_default_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --system1-adapter works across run/bench/sweep/real-bench/voice & --system1 stays off."""  # noqa: E501
+    from skydive_lite import cli as cli_mod
+    from skydive_lite.system1 import MLXSinglePassScorer, create_system1
+
+    adapter_dir = tmp_path / "lora_adapter"
+    adapter_dir.mkdir()
+    captured: list[dict[str, Any]] = []
+
+    def _spy_create_system1(mode: str | None = "off", **kw: Any) -> Any:
+        captured.append({"mode": mode, **kw})
+        return None
+
+    monkeypatch.setattr(cli_mod, "create_system1", _spy_create_system1)
+
+    # Default --system1 is off and --system1-adapter is None across all 5 subcommands
+    for argv in (
+        ["run", "scroll down", "--mock-bridge"],
+        ["bench", "--suite", "b", "--tasks", "T1", "--trials", "1", "--out-dir", str(tmp_path)],
+    ):
+        captured.clear()
+        rc = cli_mod.main(argv)
+        assert rc == 0
+        assert captured and captured[0]["mode"] == "off"
+        assert captured[0]["adapter_path"] is None
+
+    # Forwarding --system1-adapter through run (with fastpath 'scroll down' to avoid network)
+    captured.clear()
+    rc = cli_mod.main([
+        "run", "scroll down", "--mock-bridge",
+        "--system1", "mlx", "--system1-adapter", str(adapter_dir),
+    ])
+    assert rc == 0
+    assert captured == [{
+        "mode": "mlx",
+        "model": None,
+        "base_url": None,
+        "adapter_path": str(adapter_dir),
+        "threshold": 0.85,
+    }]
+
+    # Verify all 5 subcommand parsers accept --system1-adapter and keep --system1 default off
+    for subcmd in ("run", "bench", "sweep", "real-bench", "voice"):
+        proc = subprocess.run(
+            [sys.executable, "-m", "skydive_lite.cli", subcmd, "--help"],
+            cwd=Path(_REPO_ROOT), capture_output=True, text=True, check=True,
+        )
+        assert "--system1-adapter" in proc.stdout
+        assert "--system1" in proc.stdout
+
+    # Verify real create_system1 forwards adapter_path to MLXSinglePassScorer and validates path
+    scorer = create_system1("mlx", adapter_path=adapter_dir)
+    assert isinstance(scorer, MLXSinglePassScorer)
+    assert scorer.adapter_path == str(adapter_dir)
+    with pytest.raises(FileNotFoundError):
+        create_system1("mlx", adapter_path=tmp_path / "missing_adapter")
+
+
+def test_report_system1_ax_prune_asr_metrics_and_committed_backward_compat() -> None:
+    """Verify report.py System-1%, AX Prune%, ASR p50 (ms) and committed JSONL compatibility."""
+    from bench import report as report_mod
+
+    records: list[dict[str, Any]] = [
+        # live-system1-mlx: 3 action rows (2 System-1 hits, 1 System-2 fallback with AX pruning)
+        {
+            "config": "live-system1-mlx", "task_id": "A", "trial": 0,
+            "system1_used": True, "grammar_mode": "system1:mlx",
+            "model_served": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+            "t2_obs_ms": 7.5, "t4_ttft_ms": 34.0, "t5_action_ms": 12.0,
+        },
+        {
+            "config": "live-system1-mlx", "task_id": "A", "trial": 0,
+            "system1_used": True, "grammar_mode": "system1",
+            "model_served": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+            "t2_obs_ms": 6.8, "t4_ttft_ms": 28.0, "t5_action_ms": 0.0,
+        },
+        {
+            "config": "live-system1-mlx", "task_id": "T8", "trial": 0,
+            "system1_used": False, "grammar_mode": "grammar",
+            "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+            "ax_raw_count": 80, "ax_pruned_count": 20, "ax_reduction_pct": 75.0,
+            "t2_obs_ms": 8.2, "t4_ttft_ms": 480.0, "t5_action_ms": 14.0,
+        },
+        # Task rows for live-system1-mlx (incl. voice task T8 and an errored task kept in denom)
+        _rec(config="live-system1-mlx", task_id="A", trial=0, t1=0.0, t5=54.0, cost_usd=0.0)
+        | {"level": "task", "display_mode": "live", "t1_asr_ms": None},
+        _rec(config="live-system1-mlx", task_id="T8", trial=0, t1=180.0, t5=720.0, cost_usd=0.0005)
+        | {"level": "task", "display_mode": "live", "t1_asr_ms": 180.0},
+        _rec(config="live-system1-mlx", task_id="T8", trial=1, t1=220.0, t5=0.0, cost_usd=0.0,
+             passed=False, error="http_429: rate_limit")
+        | {"level": "task", "display_mode": "live", "t1_asr_ms": 220.0},
+        # Legacy config without System-1, AX pruning, or voice tasks -> all three gracefully '—'
+        _rec(config="live-ultrafast", task_id="A", trial=0, t1=0.0, t5=915.0, cost_usd=0.0008)
+        | {"level": "task", "display_mode": "live", "t1_asr_ms": None},
+    ]
+
+    agg = report_mod.aggregate(records)
+    s1_row = agg["live-system1-mlx"]
+    assert s1_row["n"] == 3  # 429 stays in denominator!
+    assert s1_row["err_pct"] == pytest.approx(33.33)
+    assert s1_row["system1_hit_pct"] == pytest.approx(66.67)  # 2 of 3 action rows
+    assert s1_row["ax_reduction_pct"] == pytest.approx(75.0)
+    assert s1_row["asr_p50_ms"] == pytest.approx(200.0)
+
+    uf_row = agg["live-ultrafast"]
+    assert uf_row["system1_hit_pct"] is None
+    assert uf_row["ax_reduction_pct"] is None
+    assert uf_row["asr_p50_ms"] is None
+
+    md = report_mod.render_markdown(agg, records, ["sample.jsonl"])
+    assert "System-1%" in md and "AX Prune%" in md and "ASR p50 (ms)" in md
+    assert "66.7%" in md and "75.0%" in md and "200.0" in md
+    assert "| `live-ultrafast` |" in md and "| — | — |" in md
+
+    # Backward compatibility on real committed benchmarks/results/*.jsonl
+    results_dir = Path(_REPO_ROOT) / "benchmarks" / "results"
+    if results_dir.is_dir() and list(results_dir.glob("*.jsonl")):
+        committed_recs = load_records(results_dir)
+        committed_agg = report_mod.aggregate(committed_recs)
+        assert committed_agg["deepseek-ultrafast-fan1"]["system1_hit_pct"] is None
+        assert committed_agg["deepseek-ultrafast-fan1"]["ax_reduction_pct"] is None
+        assert committed_agg["deepseek-ultrafast-fan1"]["asr_p50_ms"] is not None
+        assert committed_agg["dryrun-scripted"]["asr_p50_ms"] is None
+        committed_md = report_mod.render_markdown(
+            committed_agg, committed_recs, [str(p) for p in sorted(results_dir.glob("*.jsonl"))]
+        )
+        assert "| — | — |" in committed_md
+
+
+def test_charts_live_system1_mlx_vs_ultrafast_waterfall_and_no_freefall(tmp_path: Path) -> None:
+    """Verify live-system1-mlx vs live-ultrafast ordering, accents, breakdown, & ZERO Freefall."""
+    from bench.charts import CONFIG_ACCENTS, render_real_apps_svg
+
+    live_configs = (
+        ("live-adaptive", 420.0, 22.0, 260.0, 340.0, 0.0005),
+        ("live-vlm2stage", 1850.0, 95.0, 620.0, 1710.0, 0.0014),
+        ("live-standard", 1320.0, 92.0, 680.0, 1210.0, 0.0002),
+        ("live-ultrafast", 915.0, 95.0, 610.0, 815.0, 0.0008),
+        ("live-system1-lexical", 24.0, 7.0, 0.0, 8.0, 0.0),
+        ("live-system1-mlx", 56.0, 8.0, 0.0, 41.0, 0.0),
+    )
+    rows = [
+        _rec(
+            config=cfg, task_id="A", trial=1,
+            t2=t2, t3=t3, t4=t4, t5=t5, t6=t5 + 6.0, cost_usd=cost,
+        ) | {"level": "task", "display_mode": "live"}
+        for cfg, t5, t2, t3, t4, cost in live_configs
+    ]
+    summaries = summarize_configs(rows)
+    assert [s.config for s in summaries] == [
+        "live-system1-mlx",
+        "live-system1-lexical",
+        "live-ultrafast",
+        "live-standard",
+        "live-vlm2stage",
+        "live-adaptive",
+    ]
+
+    wf_svg = render_latency_waterfall_svg(summaries)
+    pr_svg = render_pareto_svg(summaries)
+    suite_c_rows = [
+        _rec(
+            config="live-system1-mlx", task_id="R1",
+            t2=8.0, t3=0.0, t4=40.0, t5=56.0, cost_usd=0.0,
+        ) | {"level": "task", "display_mode": "live"},
+        _rec(
+            config="live-ultrafast", task_id="R1",
+            t2=95.0, t3=600.0, t4=810.0, t5=915.0, cost_usd=0.0008,
+        ) | {"level": "task", "display_mode": "live"},
+    ]
+    ra_svg = render_real_apps_svg(suite_c_rows)
+
+    for svg_raw in (wf_svg, pr_svg, ra_svg):
+        _parse_svg(svg_raw)
+        assert "freefall" not in svg_raw.lower()
+
+    wf_text = _all_text(_parse_svg(wf_svg))
+    assert "System-1 vs Ultra-Fast" in wf_text
+    assert "live-system1-mlx" in wf_text
+    assert "live-ultrafast" in wf_text
+    assert "obs=8ms · ttft=33ms · act=15ms" in wf_text
+    assert "obs=95ms · net=515ms · ttft=205ms · act=100ms" in wf_text
+    assert CONFIG_ACCENTS["live-system1-mlx"] in wf_svg
+    assert CONFIG_ACCENTS["live-ultrafast"] in wf_svg
+    assert "500ms Target" in wf_text
+
+    # Also verify committed SVGs contain zero Freefall references
+    charts_dir = Path(_REPO_ROOT) / "benchmarks" / "charts"
+    for svg_file in sorted(charts_dir.glob("*.svg")):
+        assert "freefall" not in svg_file.read_text(encoding="utf-8").lower()
+

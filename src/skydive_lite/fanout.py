@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -124,6 +125,7 @@ class FanoutEngine:
         k: int = 3, stagger_ms: float | None = None,
         veto_wait_s: float = VETO_WAIT_S, cutoff_s: float = DISAGREE_CUTOFF_S,
         resolve_timeout_s: float = RESOLVE_TIMEOUT_S,
+        tiebreak_fn: Callable[..., Awaitable[str]] | None = None,
     ) -> None:
         self.planner, self.prepared, self.task, self.ctx = planner, prepared, task, ctx
         self.k = k
@@ -133,6 +135,7 @@ class FanoutEngine:
         self.stagger_s = stagger_ms / 1000.0
         self.veto_wait_s, self.cutoff_s = veto_wait_s, cutoff_s
         self.resolve_timeout_s = resolve_timeout_s
+        self.tiebreak_fn = tiebreak_fn
         self.sem = asyncio.Semaphore(3)
         self.slots: list[Any] = [None] * k
         self.all_streams: list[Any] = []
@@ -184,8 +187,17 @@ class FanoutEngine:
             return next(iter(valid.values())), None, "filter_single"
         ids = sorted(valid)
         lines = [valid[i].to_line() for i in ids]
+        ctx_text = context_summary(self.ctx)
+        if self.tiebreak_fn is not None:
+            try:
+                local_verdict = await self.tiebreak_fn(self.task, lines, ctx_text)
+            except Exception:  # noqa: BLE001 - fall back cleanly to planner.tiebreak
+                local_verdict = ""
+            tok = local_verdict.strip() if isinstance(local_verdict, str) else ""
+            if tok.isascii() and tok.isdigit() and 0 <= int(tok) < len(ids):
+                return valid[ids[int(tok)]], None, "tiebreak"
         try:
-            verdict = await self.planner.tiebreak(self.task, lines, context_summary(self.ctx))
+            verdict = await self.planner.tiebreak(self.task, lines, ctx_text)
         except Exception:  # noqa: BLE001 - fail closed on tiebreak verifier errors
             return ASK_FALLBACK, None, "tiebreak_ask"
         tok = verdict.strip() if isinstance(verdict, str) else ""
@@ -404,9 +416,12 @@ class FanoutStream:
 
 async def open_fanout(
     planner: Any, prepared: PreparedTurn, *, task: str, ctx: SafetyContext, k: int = 3,
+    tiebreak_fn: Callable[..., Awaitable[str]] | None = None,
     **kw: Any,
 ) -> FanoutStream:
     """Open K staggered speculative streams and resolve line 1 per Section 4."""
-    engine = FanoutEngine(planner, prepared, task=task, ctx=ctx, k=k, **kw)
+    engine = FanoutEngine(
+        planner, prepared, task=task, ctx=ctx, k=k, tiebreak_fn=tiebreak_fn, **kw
+    )
     result = await engine.resolve()
     return FanoutStream(engine, result)

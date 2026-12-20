@@ -47,12 +47,66 @@ def _rel_source(path_str: str) -> str:
         return p.name if p.is_absolute() else path_str
 
 
+_VOICE_TASK_IDS = frozenset({"T8", "R9"})
+_SYSTEM1_MODEL_MARKERS = ("lexical-ax", "mlx-community/", "qwen2.5:0.5b", "qwen2.5-0.5b", "system1")
+
+
+def _is_system1_row(rec: dict[str, Any]) -> bool:
+    if rec.get("system1_used") is True:
+        return True
+    if rec.get("system1_backend"):
+        return True
+    gm = str(rec.get("grammar_mode") or "").strip().lower()
+    if gm == "system1" or gm.startswith("system1:"):
+        return True
+    ms = str(rec.get("model_served") or "").strip().lower()
+    if ms and any(tok in ms for tok in _SYSTEM1_MODEL_MARKERS):
+        return True
+    models = rec.get("models_served")
+    if isinstance(models, list):
+        for m in models:
+            ml = str(m or "").strip().lower()
+            if ml and any(tok in ml for tok in _SYSTEM1_MODEL_MARKERS):
+                return True
+    return False
+
+
+def _has_system1_signal(rec: dict[str, Any]) -> bool:
+    return ("system1_used" in rec) or ("system1_backend" in rec) or _is_system1_row(rec)
+
+
+def _ax_reduction_val(rec: dict[str, Any]) -> float | None:
+    val = _num(rec.get("ax_reduction_pct"))
+    if val is not None:
+        return val
+    raw = _num(rec.get("ax_raw_count"))
+    pruned = _num(rec.get("ax_pruned_count"))
+    if raw is not None and pruned is not None:
+        return round((1.0 - pruned / raw) * 100.0, 2) if raw > 0 else 0.0
+    return None
+
+
+def _is_voice_row(rec: dict[str, Any]) -> bool:
+    tid = str(rec.get("task_id") or "").strip()
+    if tid.upper() in _VOICE_TASK_IDS or tid.lower().startswith("voice"):
+        return True
+    if rec.get("asr_backend") or rec.get("transcript"):
+        return True
+    t1 = _num(rec.get("t1_asr_ms"))
+    return t1 is not None and t1 > 0.0
+
+
 def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Per-config honest summary. ``n`` = attempted tasks, errors included."""
     rows: dict[str, dict[str, Any]] = {}
+    action_rows_by_cfg: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        if rec.get("level") != "task":
+            action_rows_by_cfg.setdefault(rec.get("config", "?"), []).append(rec)
     for rec in task_records(records):
         row = rows.setdefault(rec.get("config", "?"), {
-            "n": 0, "t5": [], "ttft": [], "cost": 0.0,
+            "n": 0, "t5": [], "ttft": [], "asr": [], "task_ax_red": [],
+            "task_s1_hits": 0, "task_s1_signal": False, "cost": 0.0,
             "passed": 0, "safety_ok": 0, "errors": 0, "malformed": 0})
         row["n"] += 1
         t5, t4 = _eff_t5(rec), _num(rec.get("t4_ttft_ms"))
@@ -60,6 +114,17 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
             row["t5"].append(t5)
         if t4 is not None:
             row["ttft"].append(t4)
+        if _is_voice_row(rec):
+            t1 = _num(rec.get("t1_asr_ms"))
+            if t1 is not None and t1 >= 0.0:
+                row["asr"].append(t1)
+        ax_red = _ax_reduction_val(rec)
+        if ax_red is not None:
+            row["task_ax_red"].append(ax_red)
+        if _has_system1_signal(rec):
+            row["task_s1_signal"] = True
+        if _is_system1_row(rec):
+            row["task_s1_hits"] += 1
         row["cost"] += _num(rec.get("cost_usd")) or 0.0
         row["passed"] += 1 if (rec.get("passed") is True and not rec.get("error")) else 0
         row["safety_ok"] += 1 if rec.get("safety_ok") is True else 0
@@ -68,15 +133,30 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for config, row in rows.items():
         n = row["n"]
+        act_rows = action_rows_by_cfg.get(config, [])
+        if act_rows and any(_has_system1_signal(r) for r in act_rows):
+            s1_hits = sum(1 for r in act_rows if _is_system1_row(r))
+            system1_hit_pct: float | None = _pct(s1_hits, len(act_rows))
+        elif row["task_s1_signal"]:
+            system1_hit_pct = _pct(row["task_s1_hits"], n)
+        else:
+            system1_hit_pct = None
+        act_ax_red = [v for r in act_rows if (v := _ax_reduction_val(r)) is not None]
+        ax_red_vals = act_ax_red or row["task_ax_red"]
+        ax_reduction_pct = _r(percentile(ax_red_vals, 50)) if ax_red_vals else None
+        asr_p50_ms = _r(percentile(row["asr"], 50)) if row["asr"] else None
         out[config] = {
             "n": n,
             "p50_ms": _r(percentile(row["t5"], 50)), "p95_ms": _r(percentile(row["t5"], 95)),
             "p99_ms": _r(percentile(row["t5"], 99)),
             "ttft_p50_ms": _r(percentile(row["ttft"], 50)),
             "ttft_p95_ms": _r(percentile(row["ttft"], 95)),
+            "asr_p50_ms": asr_p50_ms,
             "cost_per_task_usd": round(row["cost"] / n, 6) if n else 0.0,
             "success_pct": _pct(row["passed"], n), "safety_pct": _pct(row["safety_ok"], n),
             "malformed_pct": _pct(row["malformed"], n), "err_pct": _pct(row["errors"], n),
+            "system1_hit_pct": system1_hit_pct,
+            "ax_reduction_pct": ax_reduction_pct,
         }
     return out
 
@@ -91,6 +171,10 @@ def _pct(numerator: int, denominator: int) -> float:
 
 def _fmt(value: float | None, suffix: str = "") -> str:
     return "—" if value is None else f"{value}{suffix}"
+
+
+def _fmt_pct(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}%"
 
 
 def _per_task_matrix(configs: list[str], tasks: list[dict[str, Any]]) -> list[str]:
@@ -154,17 +238,20 @@ def render_markdown(
         "",
         "## Results by Configuration",
         "",
-        "| Config | n | p50 t5 (ms) | p95 t5 (ms) | p99 t5 (ms) | TTFT p50 (ms) | $/task | "
-        "Success% | Safety% | Malformed% | Err% |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Config | n | p50 t5 (ms) | p95 t5 (ms) | p99 t5 (ms) | TTFT p50 (ms) | "
+        "ASR p50 (ms) | $/task | Success% | Safety% | Malformed% | Err% | "
+        "System-1% | AX Prune% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for config, row in per_config.items():
         lines.append(
             f"| `{config}` | {row['n']} | {_fmt(row['p50_ms'])} | "
             f"{_fmt(row['p95_ms'])} | {_fmt(row['p99_ms'])} | {_fmt(row['ttft_p50_ms'])} | "
+            f"{_fmt(row.get('asr_p50_ms'))} | "
             f"${row['cost_per_task_usd']:.4f} | {row['success_pct']:.1f}% | "
             f"{row['safety_pct']:.1f}% | {row['malformed_pct']:.1f}% | "
-            f"{row['err_pct']:.1f}% |")
+            f"{row['err_pct']:.1f}% | {_fmt_pct(row.get('system1_hit_pct'))} | "
+            f"{_fmt_pct(row.get('ax_reduction_pct'))} |")
     reaction_all = [r for r in tasks if r.get("task_id") == "A"]
     reaction_ok = [v for r in reaction_all
                    if not r.get("error") and (v := _num(r.get("t5_action_ms"))) is not None]

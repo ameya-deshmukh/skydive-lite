@@ -18,6 +18,7 @@ from .telemetry import TelemetryLogger
 
 MAX_ACTIONS_PER_EPOCH = 8
 EPOCH_TIMEOUT_S = 15.0
+_NON_INTERACTIVE_AX_ROLES = frozenset({"AXStaticText", "AXHeading", "AXImage"})
 
 
 @dataclass
@@ -64,6 +65,7 @@ class Orchestrator:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         hud: bool = False,
         system1: Any = None,
+        require_pixels: bool = False,
     ) -> None:
         self.planner, self.bridge = planner, bridge
         self.dry_run = bool(dry_run)  # callers pass False ONLY for explicit --live
@@ -73,6 +75,7 @@ class Orchestrator:
         self.on_event = on_event
         self.hud = bool(hud)
         self.system1 = system1
+        self.require_pixels = bool(require_pixels)
         self.telemetry = telemetry or TelemetryLogger(
             task_id=task_id, config=config, trial=trial, dry_run=self.dry_run
         )
@@ -132,6 +135,47 @@ class Orchestrator:
             err = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
             return {"type": "error", "error": err}
         return frame if isinstance(frame, dict) else {"type": "error", "error": "bad_frame"}
+
+    async def _ax_snapshot(self) -> dict[str, Any]:
+        try:
+            frame = await self.bridge.ax_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            err = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+            return {"type": "error", "error": err}
+        return frame if isinstance(frame, dict) else {"type": "error", "error": "bad_frame"}
+
+    def _should_use_ax_snapshot(self) -> bool:
+        if self.require_pixels or not hasattr(self.bridge, "ax_snapshot"):
+            return False
+        vision_mode = getattr(self.planner, "vision_mode", "adaptive_ax_vlm")
+        return vision_mode not in ("two_stage_glm_vlm", "single_stage")
+
+    def _needs_pixel_escalation(
+        self, task: str, frame: dict[str, Any], history: list[str]
+    ) -> bool:
+        if frame.get("type") == "error":
+            return False
+        if int(frame.get("redacted_count") or 0) > 0:
+            return True
+        raw_ax = list(frame.get("ax", []) or [])
+        interactive = [el for el in raw_ax if el.get("role") not in _NON_INTERACTIVE_AX_ROLES]
+        if not interactive:
+            return True
+        needs_v = getattr(self.planner, "_needs_vision_summary", None)
+        if callable(needs_v):
+            probe = {**frame, "jpeg_b64": frame.get("jpeg_b64") or "probe"}
+            if needs_v(task, probe, raw_ax, history):
+                return True
+        return False
+
+    async def _observe(self, task: str, history: list[str]) -> dict[str, Any]:
+        if not self._should_use_ax_snapshot():
+            return await self._snapshot()
+        frame = await self._ax_snapshot()
+        if self._needs_pixel_escalation(task, frame, history):
+            return await self._snapshot()
+        return frame
 
     @staticmethod
     def _drain_halt(queue: asyncio.Queue[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -311,7 +355,7 @@ class Orchestrator:
                 if pending_frame is not None:
                     frame, pending_frame = pending_frame, None
                 else:
-                    frame = await self._snapshot()
+                    frame = await self._observe(task, history)
                 t2_obs_ms = (time.perf_counter() - t_obs) * 1000.0
                 if frame.get("type") == "error":
                     result.status = "error"
@@ -345,6 +389,7 @@ class Orchestrator:
                             "t4_ttft_ms": round(s1.latency_ms, 2),
                             "cost_usd": 0.0,
                             "malformed_count": 0,
+                            "system1_used": True,
                             "system1_backend": s1.backend,
                             "system1_ms": round(s1.latency_ms, 2),
                             "system1_confidence": round(s1.confidence, 4),
@@ -364,6 +409,7 @@ class Orchestrator:
                                 "tier": decision.tier, "reason": decision.reason,
                                 "action": s1_action.to_line(), "op": s1_action.op,
                                 "fanout_k": 1, "vision_used": False,
+                                "system1_used": True,
                                 "gen_id": epoch_gen_id, "dry_run": self.dry_run,
                             })
                             await self._hud_banner(
@@ -389,6 +435,7 @@ class Orchestrator:
                                 "op": s1_action.op, "t2_obs_ms": round(t2_obs_ms, 2),
                                 "t3_net_ms": 0.0, "t4_ttft_ms": round(s1.latency_ms, 2),
                                 "t5_action_ms": 0.0, "cost_usd": 0.0,
+                                "system1_used": True,
                                 "system1_backend": s1.backend,
                                 "system1_confidence": round(s1.confidence, 4),
                                 "fanout_k": 1, "vision_used": False,
@@ -407,6 +454,7 @@ class Orchestrator:
                             "op": s1_action.op, "t2_obs_ms": round(t2_obs_ms, 2),
                             "t3_net_ms": 0.0, "t4_ttft_ms": round(s1.latency_ms, 2),
                             "t5_action_ms": rec["t5_action_ms"], "cost_usd": 0.0,
+                            "system1_used": True,
                             "system1_backend": s1.backend,
                             "system1_confidence": round(s1.confidence, 4),
                             "fanout_k": 1, "vision_used": False,
@@ -440,6 +488,19 @@ class Orchestrator:
                     route_decision = decide_route(
                         task, frame, raw_ax, history=history, policy=str(route_policy),
                     )
+                    if (
+                        route_decision.vision_mode in ("two_stage_glm_vlm", "single_stage")
+                        and not frame.get("jpeg_b64")
+                    ):
+                        t_esc = time.perf_counter()
+                        full_frame = await self._snapshot()
+                        t2_obs_ms += (time.perf_counter() - t_esc) * 1000.0
+                        if full_frame.get("type") != "error":
+                            frame = full_frame
+                            raw_ax = list(frame.get("ax", []) or [])
+                            prepare_kw["frame"] = frame
+                            prepare_kw["ax"] = raw_ax
+                            ctx = SafetyContext.from_frame(frame, dry_run=self.dry_run)
                     prepare_kw["model"] = route_decision.model_alias
                     prepare_kw["vision_mode"] = route_decision.vision_mode
                 try:
@@ -465,6 +526,8 @@ class Orchestrator:
                     "ax_reduction_pct": ax_reduction_pct,
                     "router_ms": router_ms,
                 }
+                if self.system1 is not None:
+                    route_meta["system1_used"] = False
                 if route_reason is not None:
                     route_meta["route_reason"] = route_reason
                     route_meta["route_entropy"] = route_decision.entropy_score
@@ -504,8 +567,15 @@ class Orchestrator:
 
                 try:
                     if k == 3:
+                        system1_tiebreak = (
+                            getattr(self.system1, "tiebreak", None)
+                            if self.system1 is not None else None
+                        )
                         fan_task = asyncio.create_task(
-                            open_fanout(self.planner, prepared, task=task, ctx=ctx, k=3)
+                            open_fanout(
+                                self.planner, prepared, task=task, ctx=ctx, k=3,
+                                tiebreak_fn=system1_tiebreak,
+                            )
                         )
                         f_wait: set[asyncio.Task[Any]] = {fan_task, cancel_task}
                         if watch_task is not None:

@@ -329,3 +329,98 @@ def test_decide_route_recovery_escalation() -> None:
     assert dec_loop.vision_mode == "two_stage_glm_vlm"
     assert dec_loop.reason == "recovery_escalation"
     assert dec_loop.router_ms < 5.0
+
+
+def _build_120_node_safari_crm_tree() -> list[dict[str, Any]]:
+    """Build a 120-node Safari CRM AX tree with dropdowns & target entities at the tail."""
+    nodes: list[dict[str, Any]] = []
+    next_id = 500
+
+    def add(role: str, title: str, *, description: str = "", value: str = "") -> int:
+        nonlocal next_id
+        eid = next_id
+        next_id += 11
+        el: dict[str, Any] = {"id": eid, "role": role, "title": title, "box": [20, 20, 90, 24]}
+        if description:
+            el["description"] = description
+        if value:
+            el["value"] = value
+        nodes.append(el)
+        return eid
+
+    # 114 noisy Safari chrome / unrelated table rows
+    for idx in range(57):
+        add("AXButton", f"Tab {idx}", description=f"Browser tab item {idx}")
+        add("AXStaticText", f"Vendor row {idx} summary text")
+
+    # 6 critical CRM controls placed at the very end of the 120-node tree
+    add("AXPopUpButton", "Status filter", value="All")
+    add("AXMenuItem", "Pending")
+    add("AXMenuItem", "Paid")
+    add("AXComboBox", "Account Selector", value="Acme Ops")
+    add("AXButton", "#1042", description="Select invoice #1042 ($1,850)")
+    add("AXButton", "Approve Invoice")
+
+    assert len(nodes) == 120
+    return nodes
+
+
+def test_prune_ax_tree_120_node_safari_crm_pins_dropdowns_and_entities() -> None:
+    ax = _build_120_node_safari_crm_tree()
+    by_title = {el["title"]: el["id"] for el in ax}
+    id_to_index = {el["id"]: i for i, el in enumerate(ax)}
+
+    task = (
+        "In Safari Acme Ops CRM, click the Status dropdown first and wait for its menu, "
+        "then select Pending, then select invoice #1042, then click Approve Invoice."
+    )
+    t0 = time.perf_counter()
+    pruned, stats = prune_ax_tree(ax, task, max_elements=25)
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert stats["raw_count"] == 120
+    assert stats["pruned_count"] == len(pruned) <= 25
+    assert stats["reduction_pct"] >= 75.0
+    assert stats["router_ms"] < 5.0
+    assert wall_ms < 5.0
+
+    pruned_ids = [el["id"] for el in pruned]
+    assert all(pid in id_to_index for pid in pruned_ids)
+    assert [id_to_index[pid] for pid in pruned_ids] == sorted(
+        id_to_index[pid] for pid in pruned_ids
+    )
+    pruned_id_set = set(pruned_ids)
+    for title in (
+        "Status filter",     # AXPopUpButton
+        "Pending",           # AXMenuItem + entity token
+        "Paid",              # AXMenuItem
+        "Account Selector",  # AXComboBox
+        "#1042",             # numeric entity token
+        "Approve Invoice",   # entity + modal action token
+    ):
+        assert by_title[title] in pruned_id_set, f"Safari CRM control was pruned: {title}"
+
+
+def test_prune_ax_tree_pins_numeric_and_calculator_entity_tokens() -> None:
+    ax: list[dict[str, Any]] = [
+        {"id": 100 + i, "role": "AXStaticText", "title": f"Noise 256 64 1850 row {i}"}
+        for i in range(50)
+    ]
+    ax.extend([
+        {"id": 901, "role": "AXButton", "title": "256"},
+        {"id": 902, "role": "AXButton", "title": "64"},
+        {"id": 903, "role": "AXButton", "title": "Amount $1,850"},
+        {"id": 904, "role": "AXButton", "title": "Equals"},
+        {"id": 905, "role": "AXButton", "title": "Copy"},
+        {"id": 906, "role": "AXButton", "title": "Filter"},
+    ])
+    task = (
+        "In Calculator compute 256*64= and $1,850, press equals, copy result, and check Filter."
+    )
+    pruned, stats = prune_ax_tree(ax, task, max_elements=15)
+    assert stats["pruned_count"] <= 15
+    assert stats["router_ms"] < 5.0
+    kept_ids = {el["id"] for el in pruned}
+    for eid in (901, 902, 903, 904, 905, 906):
+        assert eid in kept_ids, f"interactive entity element {eid} was dropped"
+

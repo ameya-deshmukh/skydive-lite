@@ -48,12 +48,13 @@ struct AXTarget {
     let title: String
 }
 
-final class State {
+final class State: @unchecked Sendable {
     let lock = NSLock()
     var clientFd: Int32?; var halted = false; var lastEscNs: UInt64 = 0; var seq = 0
     var prevPixels: [UInt8]?; var prevW = 0, prevH = 0, prevBpr = 0
     var axMap: [Int: AXTarget] = [:]
     var hudDefault = false; var hudUsed = false
+    var lastClickPt: CGPoint? = nil; var lastClickNs: UInt64 = 0
 }
 let state = State()
 
@@ -716,6 +717,31 @@ func handleSnapshot() {
     }
 }
 
+func handleAxSnapshot() {
+    let snap = axSnapshot()
+    let di = mainDisplayInfo()
+    let seq: Int = state.lock.withLock {
+        state.seq += 1
+        state.axMap = snap.map
+        return state.seq
+    }
+    sendJSON([
+        "type": "frame",
+        "seq": seq,
+        "pts_ns": nowNs(),
+        "width": Int(di.widthPts),
+        "height": Int(di.heightPts),
+        "scale": di.scale,
+        "app": snap.app,
+        "bundle_id": snap.bundle,
+        "modal_open": snap.modal,
+        "redacted_count": snap.secureRects.count,
+        "jpeg_b64": "",
+        "ax": snap.elements,
+        "ax_only": true,
+    ])
+}
+
 let keyCodes: [String: CGKeyCode] = [
     "return": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53,
     "up": 126, "down": 125, "left": 123, "right": 124,
@@ -734,24 +760,46 @@ func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
 }
 
 func postClick(_ pt: CGPoint, clicks: Int) {
+    let count = max(clicks, 1)
+    let now = nowNs()
+    let needsSameSpotGuard: Bool = state.lock.withLock {
+        guard let prev = state.lastClickPt, state.lastClickNs != 0, now >= state.lastClickNs else {
+            return false
+        }
+        let manhattan = abs(pt.x - prev.x) + abs(pt.y - prev.y)
+        return manhattan <= 12.0 && (now - state.lastClickNs) < 80_000_000
+    }
     let src = CGEventSource(stateID: .hidSystemState)
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
                           mouseCursorPosition: pt, mouseButton: .left) {
         move.post(tap: .cghidEventTap)
-        usleep(8_000)
+        usleep(3_000)
     }
-    for i in 1...max(clicks, 1) {
-        for isDown in [true, false] {
-            let type: CGEventType = isDown ? .leftMouseDown : .leftMouseUp
-            if let ev = CGEvent(mouseEventSource: src, mouseType: type,
-                                mouseCursorPosition: pt, mouseButton: .left) {
-                ev.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-                ev.post(tap: .cghidEventTap)
-            }
-            usleep(12_000)
+    if needsSameSpotGuard {
+        usleep(20_000)
+    }
+    for i in 1...count {
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown,
+                              mouseCursorPosition: pt, mouseButton: .left) {
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(6_000)
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
+                            mouseCursorPosition: pt, mouseButton: .left) {
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            up.post(tap: .cghidEventTap)
+        }
+        if i < count {
+            usleep(6_000)
         }
     }
-    usleep(15_000)
+    let doneNs = nowNs()
+    state.lock.withLock {
+        state.lastClickPt = pt
+        state.lastClickNs = doneNs
+    }
+    usleep(6_000)
 }
 
 func postKey(_ key: String, flags: CGEventFlags) -> Bool {
@@ -1019,6 +1067,7 @@ func handleMessage(_ msg: [String: Any]) {
         d["dry_run"] = true; d["ts_ns"] = nowNs()
         sendJSON(d)
     case "snapshot": handleSnapshot()
+    case "ax_snapshot": handleAxSnapshot()
     case "exec": handleExec(msg)
     case "hud_banner": handleHudBanner(msg)
     default: sendError("unknown_type", "\(msg["type"] ?? "")")

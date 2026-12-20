@@ -359,6 +359,30 @@ class BridgeClient(_EventBus):
             for ev in preserved:
                 self._queue.put_nowait(ev)
 
+    async def ax_snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Request an AX-only frame (<10 ms on Apple Silicon; no screenshot/JPEG).
+
+        Drains stale buffered frames while preserving non-frame events (e.g. ``halt``/``ack``).
+        Falls back gracefully to :meth:`snapshot` if an older bridge returns ``unknown_type``.
+        """
+        deadline = time.monotonic() + timeout
+        preserved: list[dict[str, Any]] = []
+        try:
+            await asyncio.sleep(0)
+            preserved.extend(self._drain_stale_frames())
+            remaining = max(0.05, deadline - time.monotonic())
+            resp = await self.request(
+                {"type": "ax_snapshot"},
+                lambda e: e.get("type") in ("frame", "error"),
+                timeout=remaining,
+            )
+        finally:
+            for ev in preserved:
+                self._queue.put_nowait(ev)
+        if resp.get("type") == "error" and resp.get("code") == "unknown_type":
+            return await self.snapshot(timeout=max(0.05, deadline - time.monotonic()))
+        return resp
+
     async def exec_action(
         self,
         action: dict[str, Any],
@@ -518,6 +542,8 @@ class MockBridgeClient(_EventBus):
                 event["cmd_id"] = cmd["cmd_id"]
         elif typ == "snapshot":
             event = {**self._frame, "type": "frame"}
+        elif typ == "ax_snapshot":
+            event = {**self._frame, "type": "frame", "jpeg_b64": "", "ax_only": True}
         elif typ == "hud_banner":
             event = {
                 "type": "hud_banner",
@@ -558,7 +584,14 @@ class MockBridgeClient(_EventBus):
         return self._handle({"type": "doctor"})
 
     async def snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
-        return self._handle({"type": "snapshot"})
+        cmd = {"type": "snapshot"}
+        self.sent.append(cmd)
+        return self._handle(cmd)
+
+    async def ax_snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+        cmd = {"type": "ax_snapshot"}
+        self.sent.append(cmd)
+        return self._handle(cmd)
 
     async def exec_action(
         self,

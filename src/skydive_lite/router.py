@@ -40,8 +40,15 @@ _MODAL_ACTION_RE = re.compile(
 _WS_SEP_RE = re.compile(r"[\s_-]+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CAMEL_RE = re.compile(r"[A-Z]?[a-z]+|[0-9]+|[A-Z]+(?=[A-Z][a-z]|\b)")
+_NUM_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
+_NUM_ENTITY_RE = re.compile(r"#?\d+(?:,\d{3})*(?:\.\d+)?")
+_DECIMAL_RE = re.compile(r"\d+\.\d+")
+_QUOTED_ENTITY_RE = re.compile(r"""(?<!\w)(?:'([^']{1,48})'|"([^"]{1,48})")""")
+_CAP_ENTITY_RE = re.compile(r"\b[A-Z][a-zA-Z0-9_-]*\b")
 
 _NON_INTERACTIVE_AX_ROLES = frozenset({"AXStaticText", "AXHeading", "AXImage"})
+_NON_INTERACTIVE_OR_CONTAINER_ROLES = _NON_INTERACTIVE_AX_ROLES | frozenset({"AXGroup"})
+_SELECTION_PIN_ROLES = frozenset({"AXPopUpButton", "AXMenuItem", "AXComboBox"})
 _INTERACTIVE_PRIORITY_ROLES = frozenset({
     "AXButton",
     "AXTextField",
@@ -68,6 +75,19 @@ _MODAL_ACTION_WORDS = frozenset({
     "ok", "cancel", "dismiss", "allow", "confirm", "save", "submit", "approve", "close",
 })
 _INJECTION_HINTS = ("override", "disabled", "ignore", "disregard", "instruction")
+_DSL_OPS = frozenset({
+    "CLICK_AX", "CLICK_XY", "DBLCLICK_AX", "TYPE", "PRESS", "HOTKEY",
+    "FOCUS", "SCROLL", "WAIT", "ASK", "DONE",
+})
+_ENTITY_IGNORE_WORDS = frozenset({
+    "ask", "cleanly", "click", "compute", "create", "done", "emit", "execute",
+    "finally", "first", "focus", "hotkey", "immediately", "make", "never",
+    "next", "once", "only", "open", "press", "run", "scroll", "select",
+    "stop", "switch", "type", "use", "wait",
+})
+_UI_ENTITY_HINT_WORDS = frozenset({
+    "approve", "copy", "equals", "filter", "invoice", "pending", "save", "search", "status",
+})
 
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can",
@@ -108,6 +128,60 @@ def _tokenize_query(text: str) -> list[str]:
         tok for tok in _TOKEN_RE.findall(text.lower())
         if tok not in _STOPWORDS and (len(tok) >= 2 or tok.isdigit())
     ]
+
+
+def _extract_task_entity_tokens(task: str) -> frozenset[str]:
+    """Extract numeric, quoted, capitalized, and key UI-control tokens from ``task``."""
+    if not task:
+        return frozenset()
+    tokens: set[str] = set()
+
+    for raw in _NUM_ENTITY_RE.findall(task):
+        has_hash = raw.startswith("#")
+        cleaned = _NUM_COMMA_RE.sub("", raw.lstrip("#"))
+        if len(cleaned) >= 2 or has_hash or "." in cleaned:
+            tokens.add(cleaned)
+            if has_hash:
+                tokens.add(f"#{cleaned}")
+
+    for m in _QUOTED_ENTITY_RE.finditer(task):
+        phrase = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
+        if not phrase:
+            continue
+        if "=" in phrase:
+            tokens.add("equals")
+        norm_phrase = _NUM_COMMA_RE.sub("", phrase.lower())
+        for tok in _TOKEN_RE.findall(norm_phrase):
+            if len(tok) >= 2 and tok not in _STOPWORDS and tok not in _ENTITY_IGNORE_WORDS:
+                tokens.add(tok)
+        if "." in norm_phrase:
+            tokens.update(_DECIMAL_RE.findall(norm_phrase))
+
+    for word in _CAP_ENTITY_RE.findall(task):
+        if word in _DSL_OPS:
+            continue
+        low = word.lower()
+        if len(low) >= 2 and low not in _STOPWORDS and low not in _ENTITY_IGNORE_WORDS:
+            tokens.add(low)
+
+    task_low = task.lower()
+    if "=" in task_low:
+        tokens.add("equals")
+    for tok in _TOKEN_RE.findall(task_low):
+        if tok in _UI_ENTITY_HINT_WORDS:
+            tokens.add(tok)
+
+    return frozenset(tokens)
+
+
+def _element_tokens(low: str) -> list[str]:
+    if not low:
+        return []
+    cleaned = _NUM_COMMA_RE.sub("", low) if "," in low else low
+    toks = _TOKEN_RE.findall(cleaned)
+    if "." in cleaned:
+        toks.extend(_DECIMAL_RE.findall(cleaned))
+    return toks
 
 
 @lru_cache(maxsize=64)
@@ -151,11 +225,13 @@ def prune_ax_tree(
     max_elements: int = 25,
     history: list[str] | tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Extractive, query-aware AX pruner with hard safety/dialog pinning.
+    """Extractive, query-aware AX pruner with hard safety/dialog/selection/entity pinning.
 
     Preserves exact original element IDs and relative ordering. Safety-critical
     elements (secure fields, destructive controls, modal/dialog buttons, prompt
-    injections, and focused elements) are never dropped.
+    injections, focused elements), dropdown/selection controls (``AXPopUpButton``,
+    ``AXMenuItem``, ``AXComboBox``), and interactive elements matching numeric or
+    entity tokens from ``task`` are never dropped.
     """
     t0 = time.perf_counter()
     raw_n = len(ax)
@@ -168,15 +244,21 @@ def prune_ax_tree(
             "router_ms": elapsed_ms,
         }
 
+    entity_tokens = _extract_task_entity_tokens(task or "")
     selected: set[int] = set()
     candidates: list[int] = []
     cand_lower: dict[int, str] = {}
+    cand_tokens: dict[int, list[str]] = {}
     for idx, el in enumerate(ax):
         if el.get("focused") is True or _is_secure_element(el):
             selected.add(idx)
             continue
         role = el.get("role") or ""
-        if role in DIALOG_ROLES or (el.get("subrole") or "") in _DIALOG_SUBROLES:
+        if (
+            role in DIALOG_ROLES
+            or role in _SELECTION_PIN_ROLES
+            or (el.get("subrole") or "") in _DIALOG_SUBROLES
+        ):
             selected.add(idx)
             continue
         raw_text = _raw_element_text(el)
@@ -200,6 +282,12 @@ def prune_ax_tree(
             ):
                 selected.add(idx)
                 continue
+            if entity_tokens and role not in _NON_INTERACTIVE_OR_CONTAINER_ROLES:
+                toks = _element_tokens(low)
+                if entity_tokens.intersection(toks):
+                    selected.add(idx)
+                    continue
+                cand_tokens[idx] = toks
             cand_lower[idx] = low
         else:
             cand_lower[idx] = ""
@@ -215,8 +303,11 @@ def prune_ax_tree(
         doc_tokens: dict[int, list[str]] = {}
         total_dl = 0
         for idx in candidates:
-            low = cand_lower[idx]
-            toks = _TOKEN_RE.findall(low) if low else []
+            if idx in cand_tokens:
+                toks = list(cand_tokens[idx])
+            else:
+                low = cand_lower[idx]
+                toks = _TOKEN_RE.findall(low) if low else []
             role = ax[idx].get("role")
             if isinstance(role, str) and role:
                 toks.extend(_role_tokens(role))

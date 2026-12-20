@@ -467,3 +467,285 @@ def test_safety_gate_blocks_copy_button_when_secure_field_present() -> None:
     assert dec.tier == 1
     assert dec.verdict == VERDICT_CONFIRM
     assert dec.reason == "secure_field_copy_button"
+
+
+# ------------------------------------------------------- fast local ASR tests
+def test_asr_whisper_cli_uses_fast_greedy_flags_and_parses_nt_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skydive_lite import asr
+
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF1234")
+    model = tmp_path / "ggml-tiny.en.bin"
+    model.write_bytes(b"GGML")
+
+    seen_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "  In Calculator, compute 256 times 64, press equals once.\n"
+        stderr = ""
+
+    def fake_run(cmd: list[str], **_: object) -> _FakeProc:
+        seen_cmd.extend(cmd)
+        return _FakeProc()
+
+    monkeypatch.delenv("SKYDIVE_WHISPER_SERVER_URL", raising=False)
+    monkeypatch.setenv("SKYDIVE_WHISPER_THREADS", "6")
+    monkeypatch.setattr(asr, "_find_parakeet_bin", lambda: None)
+    monkeypatch.setattr(asr, "_find_whisper_bin", lambda: "/opt/homebrew/bin/whisper-cli")
+    monkeypatch.setattr(asr, "_find_whisper_model", lambda: model)
+    monkeypatch.setattr(asr.subprocess, "run", fake_run)
+
+    tr = asr.transcribe_wav(wav, backend="whisper_cpp")
+    assert tr.backend == "whisper_cpp"
+    assert tr.error is None
+    assert "256 times 64" in tr.text
+    assert seen_cmd[0] == "/opt/homebrew/bin/whisper-cli"
+    for flag, val in (("-bo", "1"), ("-bs", "1"), ("-l", "en"), ("-t", "6")):
+        idx = seen_cmd.index(flag)
+        assert seen_cmd[idx + 1] == val
+    assert "-nt" in seen_cmd
+    assert "-np" in seen_cmd
+
+    # Also verify timestamped output parsing still works
+    ts_out = "[00:00:00.000 --> 00:00:02.100]  Switch to Settings"
+    assert asr._parse_whisper_cli_output(ts_out, "") == "Switch to Settings"
+
+
+def test_asr_prefers_tiny_en_and_respects_skydive_whisper_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skydive_lite import asr
+
+    tiny = tmp_path / "ggml-tiny.en.bin"
+    base = tmp_path / "ggml-base.en.bin"
+    tiny.write_bytes(b"TINY")
+    base.write_bytes(b"BASE")
+
+    monkeypatch.delenv("SKYDIVE_WHISPER_MODEL", raising=False)
+    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    monkeypatch.setattr(asr, "_MODEL_CANDIDATES", (str(tiny), str(base)))
+    assert asr._find_whisper_model() == tiny
+
+    monkeypatch.setenv("SKYDIVE_WHISPER_MODEL", str(base))
+    assert asr._find_whisper_model() == base
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://api.example.com/inference",
+        "http://192.168.1.42:8178/inference",
+        "http://0.0.0.0:8178/inference",
+        "http://127.0.0.1@evil.example/inference",
+        "ftp://127.0.0.1:8178/inference",
+    ],
+)
+def test_asr_whisper_server_rejects_non_localhost_urls(
+    bad_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skydive_lite import asr
+
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(b"RIFF1234")
+    called = False
+
+    def fail_post(*args: object, **kwargs: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("httpx.post must never be called for non-localhost URLs")
+
+    monkeypatch.setenv("SKYDIVE_WHISPER_SERVER_URL", bad_url)
+    monkeypatch.setattr(asr.httpx, "post", fail_post)
+
+    with pytest.raises(ValueError, match="localhost"):
+        asr.validate_whisper_server_url(bad_url)
+    with pytest.raises(ValueError, match="localhost"):
+        asr.transcribe_wav(wav, backend="auto")
+    with pytest.raises(ValueError, match="localhost"):
+        asr.transcribe_wav(wav, backend="whisper_server")
+    assert called is False
+
+    status = asr.asr_status()
+    assert status["ok"] is False
+    assert "localhost" in status["note"]
+
+
+def test_asr_whisper_server_localhost_http_and_parakeet_mlx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skydive_lite import asr
+
+    for good_url in (
+        "http://127.0.0.1:8178/inference",
+        "http://localhost:8178/inference",
+        "http://[::1]:8178/inference",
+    ):
+        assert asr.validate_whisper_server_url(good_url) == good_url
+
+    wav = tmp_path / "r9.wav"
+    wav.write_bytes(b"RIFF5678")
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"text":"In Calculator compute 256 times 64"}'
+
+        def json(self) -> dict[str, str]:
+            return {"text": " In Calculator compute 256 times 64\n"}
+
+    posted: list[str] = []
+
+    def fake_post(url: str, **kwargs: object) -> _FakeResp:
+        posted.append(url)
+        assert "files" in kwargs
+        return _FakeResp()
+
+    monkeypatch.setenv("SKYDIVE_WHISPER_SERVER_URL", "http://127.0.0.1:8178/inference")
+    monkeypatch.setattr(asr.httpx, "post", fake_post)
+    tr = asr.transcribe_wav(wav, backend="auto")
+    assert tr.backend == "whisper_server"
+    assert tr.error is None
+    assert tr.text == "In Calculator compute 256 times 64"
+    assert posted == ["http://127.0.0.1:8178/inference"]
+    assert asr.asr_status()["backend"] == "whisper_server"
+
+    # Test parakeet-mlx path
+    monkeypatch.delenv("SKYDIVE_WHISPER_SERVER_URL", raising=False)
+    monkeypatch.setattr(asr, "_find_parakeet_bin", lambda: "/opt/homebrew/bin/parakeet-mlx")
+
+    class _FakeParakeetProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_parakeet_run(cmd: list[str], **_: object) -> _FakeParakeetProc:
+        out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+        (out_dir / f"{wav.stem}.txt").write_text("Open Calculator and compute 256 times 64\n")
+        return _FakeParakeetProc()
+
+    monkeypatch.setattr(asr.subprocess, "run", fake_parakeet_run)
+    ptr = asr.transcribe_wav(wav, backend="parakeet_mlx")
+    assert ptr.backend == "parakeet_mlx"
+    assert ptr.error is None
+    assert "256 times 64" in ptr.text
+
+
+# ------------------------------------------------------- R4 / R7 / R9 hardening
+def test_r4_r7_r9_prompts_and_r9_wav_phrase_stamp(tmp_path: Path) -> None:
+    from bench.real_apps import R9_PHRASE, R9_WAV_NAME, _build_r9_prompt
+
+    # R4 & R7 instruct single-step Status dropdown wait so <select> popup opens before Pending
+    assert "Status dropdown" in REAL_TASKS["R4"].prompt
+    assert "Pending" in REAL_TASKS["R4"].prompt
+    assert "#1042" in REAL_TASKS["R4"].prompt
+    assert "Approve Invoice" in REAL_TASKS["R4"].prompt
+
+    assert "Status dropdown" in REAL_TASKS["R7"].prompt
+    assert 'FOCUS "Calculator"' in REAL_TASKS["R7"].prompt
+    assert 'FOCUS "TextEdit"' in REAL_TASKS["R7"].prompt
+    assert "do NOT click Clear or Delete" in REAL_TASKS["R7"].prompt
+    assert "1850*0.1=" in REAL_TASKS["R7"].prompt
+    assert "cmd+s" in REAL_TASKS["R7"].prompt
+
+    # R9 voice phrase and constructed prompt both guard against double-equals
+    assert "never press equals twice" in R9_PHRASE.lower()
+    assert "never press equals twice" in REAL_TASKS["R9"].prompt.lower()
+    built = _build_r9_prompt("In Calculator compute 256 times 64.")
+    assert "256 times 64" in built
+    assert "never press equals twice" in built.lower()
+    assert "cmd+c" in built.lower()
+    assert _build_r9_prompt("") == REAL_TASKS["R9"].prompt
+
+    # ensure_r9_wav writes phrase stamp and regenerates stale WAV when stamp mismatches
+    wav = ensure_r9_wav(tmp_path)
+    stamp = tmp_path / f"{R9_WAV_NAME}.phrase"
+    assert wav.is_file() and stamp.is_file()
+    assert stamp.read_text(encoding="utf-8") == R9_PHRASE
+
+    stamp.write_text("stale old phrase", encoding="utf-8")
+    wav.write_bytes(b"0" * 64)
+    regenerated = ensure_r9_wav(tmp_path)
+    assert regenerated == wav
+    assert stamp.read_text(encoding="utf-8") == R9_PHRASE
+    with wave.open(str(regenerated), "rb") as wf:
+        assert wf.getframerate() == 16000
+
+
+def test_r7_live_setup_preclears_calculator_and_preserves_safety_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bench import real_apps
+    from skydive_lite.safety import VERDICT_CONFIRM, SafetyContext, SafetyGate
+
+    cleared: list[dict[str, object]] = []
+    cmds: list[list[str]] = []
+
+    class _FakeBridge:
+        events: list[dict[str, object]] = []
+
+        async def snapshot(self) -> dict[str, object]:
+            return real_apps._mock_frame(REAL_TASKS["R7"])
+
+        async def exec_action(
+            self, action: dict[str, object], **kwargs: object
+        ) -> dict[str, object]:
+            cleared.append({"action": action, "kwargs": kwargs})
+            return {"type": "ack", "ok": True, "dry_run": False}
+
+    async def fast_sleep(_: float) -> None:
+        return None
+
+    def fake_run_cmd(cmd: list[str], **_: object) -> str:
+        cmds.append(cmd)
+        return ""
+
+    monkeypatch.setattr(real_apps, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(real_apps.asyncio, "sleep", fast_sleep)
+
+    with RealWebFixtureServer() as srv, httpx.Client(base_url=srv.base_url) as client:
+        out_path = tmp_path / "r7_live_sim.jsonl"
+        out_path.write_text("", encoding="utf-8")
+        bridge = _FakeBridge()
+        planner = real_apps._RealAppScriptedPlanner("R7")
+        asyncio.run(
+            real_apps._run_single_task(
+                task=REAL_TASKS["R7"],
+                trial=0,
+                config="r7-setup-check",
+                run_id="r7-setup",
+                path=out_path,
+                dry_run=False,
+                live=True,
+                bridge=bridge,
+                planner=planner,
+                fanout="1",
+                hud=False,
+                on_event=None,
+                sandbox_root=tmp_path,
+                web_server=srv,
+                web_client=client,
+                dry_state=None,
+            )
+        )
+
+    # First two actions sent by R7 live setup must be PRESS c twice on Calculator
+    calc_clears = [
+        c for c in cleared
+        if c["action"] == {"op": "PRESS", "key": "c"}
+        and c["kwargs"].get("allow_apps") == ["Calculator"]
+    ]
+    assert len(calc_clears) == 2
+    assert any(cmd[:3] == ["open", "-a", "TextEdit"] for cmd in cmds)
+    assert any(cmd[:3] == ["open", "-a", "Safari"] for cmd in cmds)
+
+    # SafetyGate MUST still require confirmation if planner tries to click Calculator Delete
+    calc_ctx = SafetyContext(
+        app="Calculator",
+        ax=[{"id": 5, "role": "AXButton", "title": "Delete"}],
+    )
+    dec = asyncio.run(SafetyGate().check(Action(op="CLICK_AX", id=5), calc_ctx))
+    assert dec.tier == 1
+    assert dec.verdict == VERDICT_CONFIRM
+
