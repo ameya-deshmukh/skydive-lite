@@ -208,6 +208,8 @@ class SafetyGate:
             if (el or {}).get("role") == "AXSecureTextField":
                 return SafetyDecision(VERDICT_CONFIRM, 1, "secure_field_access")
             label = _label_of(el)
+            if _has_secure_field(ctx) and re.search(r"(?i)\bcopy\b", _element_text(el)):
+                return SafetyDecision(VERDICT_CONFIRM, 1, "secure_field_copy_button")
             if DESTRUCTIVE_LABEL_RE.search(_element_text(el)):
                 if injection:
                     return SafetyDecision(VERDICT_BLOCK, 1, f"prompt_injection_guard:{label}")

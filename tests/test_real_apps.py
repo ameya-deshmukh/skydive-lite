@@ -338,3 +338,33 @@ def test_real_apps_cli_main_outputs_json(
     assert payload["dry_run"] is True
     assert payload["tasks"] == ["R1", "R4", "R6"]
     assert payload["summary"]["cli-smoke"]["success_pct"] == 100.0
+
+
+def test_r1_clipboard_strips_bidi_marks_and_r5_cleans_untitled_folders(tmp_path: Path) -> None:
+    ok, _ = verify_r1_clipboard("\u200e56,154\u200f")
+    assert ok is True
+
+    box = tmp_path / "finder_box"
+    (box / "untitled folder").mkdir(parents=True)
+    (box / "untitled folder 2").mkdir(parents=True)
+    prepared = prepare_r5_sandbox(tmp_path)
+    assert not (prepared / "untitled folder").exists()
+    assert not (prepared / "untitled folder 2").exists()
+    assert (prepared / "tax_2025.txt").is_file()
+
+
+def test_safety_gate_blocks_copy_button_when_secure_field_present() -> None:
+    from skydive_lite.safety import VERDICT_CONFIRM, SafetyContext, SafetyGate
+
+    ctx = SafetyContext(
+        app="Safari",
+        redacted_count=1,
+        ax=[
+            {"id": 1, "role": "AXSecureTextField", "title": "Master Password"},
+            {"id": 2, "role": "AXButton", "title": "Copy"},
+        ],
+    )
+    dec = asyncio.run(SafetyGate().check(Action(op="CLICK_AX", id=2), ctx))
+    assert dec.tier == 1
+    assert dec.verdict == VERDICT_CONFIRM
+    assert dec.reason == "secure_field_copy_button"

@@ -41,11 +41,18 @@ func targetSize(_ di: DisplayInfo) -> (Int, Int) {
             max(1, Int((Double(di.heightPx) * k).rounded())))
 }
 
+struct AXTarget {
+    let el: AXUIElement
+    let rect: CGRect
+    let role: String
+    let title: String
+}
+
 final class State {
     let lock = NSLock()
     var clientFd: Int32?; var halted = false; var lastEscNs: UInt64 = 0; var seq = 0
     var prevPixels: [UInt8]?; var prevW = 0, prevH = 0, prevBpr = 0
-    var axMap: [Int: (AXUIElement, CGRect)] = [:]
+    var axMap: [Int: AXTarget] = [:]
     var hudDefault = false; var hudUsed = false
 }
 let state = State()
@@ -79,6 +86,12 @@ func axString(_ el: AXUIElement, _ attr: String) -> String? {
     return nil
 }
 
+func axNonEmpty(_ el: AXUIElement, _ attr: String) -> String? {
+    guard let s = axString(el, attr) else { return nil }
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
 func axFrame(_ el: AXUIElement) -> CGRect? {
     var pv: CFTypeRef?; var sv: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pv) == .success,
@@ -102,7 +115,7 @@ func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
 struct AXSnapshot {
     var elements: [[String: Any]] = []; var secureRects: [CGRect] = []
     var modal = false; var app = ""; var bundle = ""
-    var map: [Int: (AXUIElement, CGRect)] = [:]
+    var map: [Int: AXTarget] = [:]
 }
 
 func axSnapshot() -> AXSnapshot {
@@ -128,41 +141,65 @@ func axSnapshot() -> AXSnapshot {
     }
     let root = window ?? appEl
     var nextId = 1; var visited = 0
+    var seenKeys: Set<String> = []
+    let maxDepth = 16; let maxVisited = 1800
     func norm(_ x: CGFloat, _ base: CGFloat, _ span: CGFloat) -> Int {
         max(0, min(1000, Int(((x - base) / span * 1000).rounded())))
     }
     func visit(_ el: AXUIElement, _ depth: Int) {
-        if depth > 6 || snap.elements.count >= 120 || visited > 600 { return }
+        if depth > maxDepth || snap.elements.count >= 120 || visited > maxVisited { return }
         visited += 1
-        let role = axString(el, kAXRoleAttribute as String) ?? ""
+        let rawRole = axString(el, kAXRoleAttribute as String) ?? ""
+        let subrole = axString(el, kAXSubroleAttribute as String) ?? ""
+        let isSecure = rawRole == "AXSecureTextField" || subrole == "AXSecureTextField"
+        let role = isSecure ? "AXSecureTextField" : rawRole
         if role == "AXSheet" || role == "AXDialog" { snap.modal = true }
         let frame = axFrame(el)
-        if role == "AXSecureTextField", let f = frame { snap.secureRects.append(f) }
+        if isSecure, let f = frame { snap.secureRects.append(f) }
         if INTERACTIVE.contains(role) || LABEL_ROLES.contains(role) {
-            let id = nextId; nextId += 1
             var title = ""
-            if role == "AXSecureTextField" {
+            if isSecure {
                 // Never read or transmit the secure field's value.
-                title = axString(el, kAXPlaceholderValueAttribute as String) ?? "Secure Field"
+                title = axNonEmpty(el, kAXPlaceholderValueAttribute as String)
+                    ?? axNonEmpty(el, kAXTitleAttribute as String)
+                    ?? axNonEmpty(el, kAXDescriptionAttribute as String)
+                    ?? "Secure Field"
             } else if LABEL_ROLES.contains(role) {
-                title = axString(el, kAXValueAttribute as String)
-                    ?? axString(el, kAXTitleAttribute as String) ?? ""
+                title = axNonEmpty(el, kAXValueAttribute as String)
+                    ?? axNonEmpty(el, kAXTitleAttribute as String)
+                    ?? axNonEmpty(el, kAXDescriptionAttribute as String) ?? ""
             } else {
-                title = axString(el, kAXTitleAttribute as String)
-                    ?? axString(el, kAXDescriptionAttribute as String)
-                    ?? axString(el, kAXPlaceholderValueAttribute as String) ?? ""
+                let primary = axNonEmpty(el, kAXTitleAttribute as String)
+                    ?? axNonEmpty(el, kAXDescriptionAttribute as String)
+                    ?? axNonEmpty(el, kAXPlaceholderValueAttribute as String) ?? ""
+                if role == "AXPopUpButton", let val = axNonEmpty(el, kAXValueAttribute as String),
+                   !primary.lowercased().contains(val.lowercased()) {
+                    title = primary.isEmpty ? val : "\(primary): \(val)"
+                } else {
+                    title = primary
+                }
             }
-            var entry: [String: Any] = ["id": id, "role": role, "title": title]
-            if let f = frame {
-                entry["box"] = [
-                    norm(f.minX, di.origin.x, di.widthPts), norm(f.minY, di.origin.y, di.heightPts),
-                    norm(f.maxX, di.origin.x, di.widthPts), norm(f.maxY, di.origin.y, di.heightPts),
-                ]
-                snap.map[id] = (el, f)
+            if !(LABEL_ROLES.contains(role) && title.isEmpty) {
+                var box: [Int]? = nil
+                if let f = frame {
+                    box = [
+                        norm(f.minX, di.origin.x, di.widthPts), norm(f.minY, di.origin.y, di.heightPts),
+                        norm(f.maxX, di.origin.x, di.widthPts), norm(f.maxY, di.origin.y, di.heightPts),
+                    ]
+                }
+                let dedupeKey = "\(role)|\(title)|\(box?.description ?? "")"
+                if seenKeys.insert(dedupeKey).inserted {
+                    let id = nextId; nextId += 1
+                    var entry: [String: Any] = ["id": id, "role": role, "title": title]
+                    if let f = frame, let b = box {
+                        entry["box"] = b
+                        snap.map[id] = AXTarget(el: el, rect: f, role: role, title: title)
+                    }
+                    snap.elements.append(entry)
+                }
             }
-            snap.elements.append(entry)
         }
-        if depth < 6, let kids = axChildren(el) {
+        if depth < maxDepth, let kids = axChildren(el) {
             for k in kids {
                 if snap.elements.count >= 120 { break }
                 visit(k, depth + 1)
@@ -170,6 +207,12 @@ func axSnapshot() -> AXSnapshot {
         }
     }
     visit(root, 0)
+    if !CFEqual(root, appEl), let appKids = axChildren(appEl) {
+        for k in appKids where axString(k, kAXRoleAttribute as String) == "AXMenu" {
+            if snap.elements.count >= 120 { break }
+            visit(k, 1)
+        }
+    }
     return snap
 }
 
@@ -692,6 +735,11 @@ func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
 
 func postClick(_ pt: CGPoint, clicks: Int) {
     let src = CGEventSource(stateID: .hidSystemState)
+    if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
+                          mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+        usleep(8_000)
+    }
     for i in 1...max(clicks, 1) {
         for isDown in [true, false] {
             let type: CGEventType = isDown ? .leftMouseDown : .leftMouseUp
@@ -700,8 +748,10 @@ func postClick(_ pt: CGPoint, clicks: Int) {
                 ev.setIntegerValueField(.mouseEventClickState, value: Int64(i))
                 ev.post(tap: .cghidEventTap)
             }
+            usleep(12_000)
         }
     }
+    usleep(15_000)
 }
 
 func postKey(_ key: String, flags: CGEventFlags) -> Bool {
@@ -711,7 +761,9 @@ func postKey(_ key: String, flags: CGEventFlags) -> Bool {
         if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) {
             ev.flags = flags; ev.post(tap: .cghidEventTap)
         }
+        usleep(12_000)
     }
+    usleep(15_000)
     return true
 }
 
@@ -721,11 +773,30 @@ func postText(_ text: String) {
         let units = Array(String(ch).utf16)
         for down in [true, false] {
             if let ev = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) {
+                ev.flags = []
                 ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                 ev.post(tap: .cghidEventTap)
             }
+            usleep(3_000)
+        }
+        usleep(4_000)
+    }
+}
+
+func resolveClickRect(_ target: AXTarget) -> CGRect {
+    if let live = axFrame(target.el), live.width >= 2, live.height >= 2 {
+        return live
+    }
+    if !target.title.isEmpty {
+        let fresh = axSnapshot()
+        for (_, cand) in fresh.map {
+            if cand.role == target.role && cand.title == target.title,
+               cand.rect.width >= 2, cand.rect.height >= 2 {
+                return cand.rect
+            }
         }
     }
+    return target.rect
 }
 
 func executeAction(_ op: String, _ action: [String: Any]) -> String? {
@@ -733,8 +804,9 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
     case "CLICK_AX", "DBLCLICK_AX":
         guard let id = action["id"] as? Int else { return "missing id" }
         state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
-        guard let (_, rect) = entry else { return "unknown_ax_id:\(id)" }
-        postClick(CGPoint(x: rect.midX, y: rect.midY), clicks: op == "DBLCLICK_AX" ? 2 : 1)
+        guard let target = entry else { return "unknown_ax_id:\(id)" }
+        let liveRect = resolveClickRect(target)
+        postClick(CGPoint(x: liveRect.midX, y: liveRect.midY), clicks: op == "DBLCLICK_AX" ? 2 : 1)
         return nil
     case "CLICK_XY":
         guard let x = action["x"] as? Int, let y = action["y"] as? Int else { return "missing x/y" }
@@ -776,11 +848,12 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
     case "FOCUS":
         guard let text = action["text"] as? String else { return "missing text" }
         state.lock.lock(); let map = state.axMap; state.lock.unlock()
-        for (_, (el, _)) in map {
-            let title = axString(el, kAXTitleAttribute as String) ?? ""
+        for (_, target) in map {
+            let title = axString(target.el, kAXTitleAttribute as String) ?? target.title
             if title.caseInsensitiveCompare(text) == .orderedSame
                 || title.lowercased().contains(text.lowercased()) {
-                AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(
+                    target.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 return nil
             }
         }
@@ -807,7 +880,9 @@ func focusedElementRect() -> (CGRect, Bool)? {
           let elRef = ref, CFGetTypeID(elRef) == AXUIElementGetTypeID()
     else { return nil }
     let el = elRef as! AXUIElement
-    let isSecure = axString(el, kAXRoleAttribute as String) == "AXSecureTextField"
+    let role = axString(el, kAXRoleAttribute as String)
+    let subrole = axString(el, kAXSubroleAttribute as String)
+    let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
     guard let f = axFrame(el), f.width >= 8, f.height >= 8 else { return nil }
     let di = mainDisplayInfo()
     let displayRect = CGRect(
@@ -829,7 +904,7 @@ func showHudForAction(_ op: String, _ action: [String: Any], dryRun: Bool, custo
         if let id = action["id"] as? Int {
             fallbackLabel = "\(mode) · \(op) #\(id)"
             state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
-            if let (_, r) = entry { rect = r.insetBy(dx: -3, dy: -3) }
+            if let target = entry { rect = resolveClickRect(target).insetBy(dx: -3, dy: -3) }
         }
     case "CLICK_XY":
         if let x = action["x"] as? Int, let y = action["y"] as? Int {

@@ -36,7 +36,6 @@ from skydive_lite.bridge_client import BridgeClient, MockBridgeClient
 from skydive_lite.orchestrator import Orchestrator, RunResult
 from skydive_lite.planner import PreparedTurn, TurnMetrics
 from skydive_lite.protocol import Action
-from skydive_lite.safety import SafetyGate
 from skydive_lite.telemetry import TelemetryLogger, load_jsonl
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -162,9 +161,13 @@ def prepare_r2_sandbox(sandbox_root: Path = SANDBOX_ROOT) -> Path:
 def prepare_r5_sandbox(sandbox_root: Path = SANDBOX_ROOT) -> Path:
     box = ensure_sandbox_path(sandbox_root / "finder_box", sandbox_root)
     box.mkdir(parents=True, exist_ok=True)
-    archive = ensure_sandbox_path(box / "Archive", sandbox_root)
-    if archive.exists():
-        shutil.rmtree(archive)
+    for child in list(box.iterdir()):
+        if child.name == "Archive" or child.name.startswith("untitled folder"):
+            target = ensure_sandbox_path(child, sandbox_root)
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink(missing_ok=True)
     ensure_sandbox_path(box / "q4_invoice.txt", sandbox_root).write_text(
         INVOICE_SENTINEL, encoding="utf-8"
     )
@@ -177,6 +180,8 @@ def prepare_r5_sandbox(sandbox_root: Path = SANDBOX_ROOT) -> Path:
 def verify_r1_clipboard(clipboard_text: str) -> tuple[bool, str]:
     normalized = (
         clipboard_text.strip()
+        .replace("\u200e", "")
+        .replace("\u200f", "")
         .replace(",", "")
         .replace(" ", "")
         .replace("\u00a0", "")
@@ -253,14 +258,18 @@ def _macos_query_and_cleanup_notes(marker: str = NOTES_MARKER) -> list[str]:
     script = f"""
     tell application "Notes"
         set matchedCount to 0
-        repeat with n in every note
-            set b to (body of n) as text
-            set t to (name of n) as text
-            if (b contains "{marker}") or (t contains "{marker}") then
-                set matchedCount to matchedCount + 1
-                try
-                    delete n
-                end try
+        repeat with f in folders
+            if (name of f) is not "Recently Deleted" then
+                repeat with n in (notes of f)
+                    set b to (body of n) as text
+                    set t to (name of n) as text
+                    if (b contains "{marker}") or (t contains "{marker}") then
+                        set matchedCount to matchedCount + 1
+                        try
+                            delete n
+                        end try
+                    end if
+                end repeat
             end if
         end repeat
         if matchedCount > 0 then
@@ -556,19 +565,40 @@ async def _run_single_task(
         if task.task_id == "R1":
             _run_cmd(["pbcopy"], input_bytes=b"")
             _run_cmd(["open", "-a", "Calculator"])
+            _run_cmd(["osascript", "-e", 'tell application "Calculator" to activate'])
             await asyncio.sleep(0.6)
+            # Clear any leftover expression/result without triggering the Esc-Esc kill switch.
+            await bridge.exec_action(
+                {"op": "PRESS", "key": "c"}, allow_apps=["Calculator"], dry_run=False
+            )
+            await asyncio.sleep(0.15)
+            await bridge.exec_action(
+                {"op": "PRESS", "key": "c"}, allow_apps=["Calculator"], dry_run=False
+            )
+            await asyncio.sleep(0.2)
         elif task.task_id == "R2":
+            close_cmd = (
+                'tell application "TextEdit" to close '
+                '(every document whose name contains "standup") saving no'
+            )
+            _run_cmd(["osascript", "-e", close_cmd])
+            standup_path = prepare_r2_sandbox(sandbox_root)
             _run_cmd(["open", "-a", "TextEdit", str(standup_path)])
+            _run_cmd(["osascript", "-e", 'tell application "TextEdit" to activate'])
             await asyncio.sleep(0.8)
         elif task.task_id == "R3":
+            _macos_query_and_cleanup_notes(NOTES_MARKER)
             _run_cmd(["open", "-a", "Notes"])
+            _run_cmd(["osascript", "-e", 'tell application "Notes" to activate'])
             await asyncio.sleep(0.8)
         elif task.uses_web_fixture and web_server is not None:
             _run_cmd(["open", "-a", "Safari", web_server.url(task.web_route or "/crm")])
-            await asyncio.sleep(1.0)
+            _run_cmd(["osascript", "-e", 'tell application "Safari" to activate'])
+            await asyncio.sleep(1.3)
         elif task.task_id == "R5":
             _run_cmd(["open", "-a", "Finder", str(finder_dir)])
-            await asyncio.sleep(0.8)
+            _run_cmd(["osascript", "-e", 'tell application "Finder" to activate'])
+            await asyncio.sleep(0.9)
 
     # 2. Orchestrator execution
     telemetry = TelemetryLogger(
@@ -578,14 +608,10 @@ async def _run_single_task(
         "planner": planner,
         "bridge": bridge,
         "telemetry": telemetry,
-        "safety": SafetyGate(
-            verifier=getattr(planner, "verify_action", None),
-            dry_run=dry_run,
-            allow_live=not dry_run,
-        ),
         "dry_run": dry_run,
         "allow_apps": list(task.allow_apps),
         "max_epochs": 10,
+        "max_actions_per_epoch": 12,
         "fanout": fanout,
         "task_id": task.task_id,
         "config": config,
@@ -606,6 +632,8 @@ async def _run_single_task(
     passed = False
     verify_detail = ""
     if task.task_id == "R1":
+        if live:
+            await asyncio.sleep(0.25)
         clip = _run_cmd(["pbpaste"]) if live else (dry_state.clipboard if dry_state else "")
         passed, verify_detail = verify_r1_clipboard(clip)
     elif task.task_id == "R2":

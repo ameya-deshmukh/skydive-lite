@@ -28,7 +28,6 @@ from skydive_lite.bridge_client import BridgeClient, _EventBus
 from skydive_lite.orchestrator import Orchestrator, RunResult
 from skydive_lite.planner import PreparedTurn, TurnMetrics
 from skydive_lite.protocol import Action
-from skydive_lite.safety import SafetyGate
 from skydive_lite.telemetry import TelemetryLogger, load_jsonl
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -412,8 +411,6 @@ async def run_task(
                                 trial=trial, dry_run=dry_run)
     orch_kw: dict[str, Any] = {
         "planner": planner, "bridge": bridge, "telemetry": telemetry,
-        "safety": SafetyGate(verifier=getattr(planner, "verify_action", None),
-                             dry_run=dry_run, allow_live=not dry_run),
         "dry_run": dry_run, "allow_apps": list(FIXTURE_ALLOW_APPS), "max_epochs": 10,
         "fanout": fanout, "task_id": task_id, "config": config, "trial": trial,
     }
