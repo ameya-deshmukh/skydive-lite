@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ _ANSI = {
     "blue": "\x1b[1;34m",
 }
 
+_MODEL_HELP = "ultrafast|standard|kimi|auto|adaptive|cost-first|<id>"
+
 
 def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> str:
     """Format an orchestrator six-clock event into a single-line stderr ticker."""
@@ -39,6 +42,11 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
         return "-" if val is None else f"{float(val):.0f}ms"
 
     kind = str(event.get("event") or "info")
+    if kind == "voice":
+        text = str(event.get("transcript") or "")
+        backend = str(event.get("backend") or "asr")
+        asr_ms = _ms(event.get("t1_asr_ms"))
+        return f"{_c('blue', '[VOICE]')} {text!r}  {_c('dim', f'asr={asr_ms} ({backend})')}"
     if kind == "halt":
         reason = str(event.get("reason") or "halted")
         return f"{_c('red', '[HALT]')} {reason}"
@@ -70,6 +78,12 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
         tags.append(_c("blue", f"K={int(event['fanout_k'])}"))
     if event.get("vision_used"):
         tags.append(_c("amber", "VLM"))
+    raw_n = event.get("ax_raw_count")
+    pruned_n = event.get("ax_pruned_count")
+    if isinstance(raw_n, int) and isinstance(pruned_n, int) and raw_n > pruned_n:
+        tags.append(_c("cyan", f"AX {raw_n}->{pruned_n}"))
+    if event.get("route_reason"):
+        tags.append(_c("blue", str(event["route_reason"])))
     cost = event.get("cost_usd")
     cost_str = f"${float(cost):.5f}" if isinstance(cost, (int, float)) else ""
     parts = [badge, action, _c("dim", clocks), *tags]
@@ -124,16 +138,16 @@ async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
     return 0, {"ok": True, "binary": str(path), "asr": asr.asr_status(), **info}
 
 
-async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+async def _execute_task(
+    args: argparse.Namespace, task: str, *, ticker: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[int, dict[str, Any]]:
     # Dry-run is ALWAYS the default; only an explicit --live flag disables it.
     dry_run = not bool(args.live)
     hud = bool(args.hud)
-    task = args.task or args.task_opt
-    if not task:
-        return 2, {"ok": False, "error": "missing task (pass positional or --task)"}
+    prune_ax = not bool(getattr(args, "no_prune_ax", False))
     planner = Planner(
         api_key=os.environ.get("FIREWORKS_API_KEY"), wire_mode=args.wire_mode,
-        vision_mode=args.vision_mode, model=args.model,
+        vision_mode=args.vision_mode, model=args.model, prune_ax=prune_ax,
     )
     telemetry = TelemetryLogger(
         args.jsonl, config=args.config, task_id=args.task_id or "cli",
@@ -149,7 +163,7 @@ async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             planner=planner, bridge=bridge, telemetry=telemetry, dry_run=dry_run,
             allow_apps=args.allow_app, max_epochs=args.max_epochs, fanout=args.fanout,
             task_id=args.task_id or "cli", config=args.config, trial=args.trial,
-            on_event=_make_ticker(args), hud=hud,
+            on_event=ticker if ticker is not None else _make_ticker(args), hud=hud,
         )
         result = await orch.run(task)
     finally:
@@ -157,6 +171,53 @@ async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         await planner.aclose()
     code = 0 if result.status == "done" else 1
     return code, {"ok": code == 0, "dry_run": dry_run, **result.to_dict()}
+
+
+async def _run_task(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    task = args.task or args.task_opt
+    if not task:
+        return 2, {"ok": False, "error": "missing task (pass positional or --task)"}
+    return await _execute_task(args, task)
+
+
+async def _run_voice(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    from . import asr
+
+    dry_run = not bool(args.live)
+    ticker = _make_ticker(args)
+    tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if args.wav:
+            wav_path = Path(args.wav)
+        else:
+            tmpdir = tempfile.TemporaryDirectory(prefix="skydive-voice-")
+            wav_path = Path(tmpdir.name) / "mic.wav"
+            try:
+                asr.record_mic_wav(wav_path, seconds=args.seconds)
+            except (RuntimeError, ValueError) as exc:
+                return 2, {"ok": False, "dry_run": dry_run, "error": str(exc)}
+        transcript = asr.transcribe_wav(wav_path, backend=args.backend)
+        if transcript.error or not transcript.text.strip():
+            return 1, {
+                "ok": False, "dry_run": dry_run,
+                "error": transcript.error or "empty_transcript",
+                "transcript": transcript.to_dict(),
+            }
+        if ticker is not None:
+            ticker({
+                "event": "voice", "transcript": transcript.text,
+                "t1_asr_ms": transcript.latency_ms, "backend": transcript.backend,
+                "dry_run": dry_run,
+            })
+        code, payload = await _execute_task(args, transcript.text, ticker=ticker)
+        return code, {
+            **payload,
+            "t1_asr_ms": round(transcript.latency_ms, 2),
+            "transcript": transcript.to_dict(),
+        }
+    finally:
+        if tmpdir is not None:
+            tmpdir.cleanup()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--task", dest="task_opt", default=None, help="Task text")
     p_run.add_argument("--dry-run", action="store_true", default=False, help="Dry-run (default)")
     p_run.add_argument("--live", action="store_true", default=False, help="Enable live OS input")
-    p_run.add_argument("--model", default="ultrafast", help="ultrafast|standard|kimi|auto|<id>")
+    p_run.add_argument("--model", default="ultrafast", help=_MODEL_HELP)
     p_run.add_argument("--wire-mode", choices=WIRE_MODES, default=None)
     p_run.add_argument("--vision-mode", choices=VISION_MODES, default=None)
     p_run.add_argument("--fanout", choices=("auto", "1", "3"), default="auto",
@@ -179,11 +240,36 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-epochs", type=int, default=8)
     p_run.add_argument("--jsonl", default=None, help="Append telemetry JSONL to this path")
     p_run.add_argument("--mock-bridge", action="store_true", help="Use deterministic mock bridge")
+    p_run.add_argument("--no-prune-ax", action="store_true", default=False,
+                       help="Disable query-aware AX tree compression (send full AX table)")
     p_run.add_argument("--allow-app", action="append", default=None)
     p_run.add_argument("--config", default="cli")
     p_run.add_argument("--task-id", default=None)
     p_run.add_argument("--trial", type=int, default=0)
     _add_optics_flags(p_run)
+
+    p_voice = sub.add_parser("voice", help="Record or transcribe local audio and run the task")
+    p_voice.add_argument("--wav", default=None, help="16 kHz WAV file (records mic if omitted)")
+    p_voice.add_argument("--seconds", type=float, default=4.0,
+                         help="Mic recording duration in seconds when --wav is omitted")
+    p_voice.add_argument("--backend", choices=("auto", "whisper_cpp", "stub"), default="auto",
+                         help="Local ASR backend")
+    p_voice.add_argument("--dry-run", action="store_true", default=False, help="Dry-run (default)")
+    p_voice.add_argument("--live", action="store_true", default=False, help="Enable live OS input")
+    p_voice.add_argument("--model", default="ultrafast", help=_MODEL_HELP)
+    p_voice.add_argument("--wire-mode", choices=WIRE_MODES, default=None)
+    p_voice.add_argument("--vision-mode", choices=VISION_MODES, default=None)
+    p_voice.add_argument("--fanout", choices=("auto", "1", "3"), default="auto")
+    p_voice.add_argument("--max-epochs", type=int, default=8)
+    p_voice.add_argument("--jsonl", default=None, help="Append telemetry JSONL to this path")
+    p_voice.add_argument("--mock-bridge", action="store_true", help="Use deterministic mock bridge")
+    p_voice.add_argument("--no-prune-ax", action="store_true", default=False,
+                         help="Disable query-aware AX tree compression")
+    p_voice.add_argument("--allow-app", action="append", default=None)
+    p_voice.add_argument("--config", default="voice")
+    p_voice.add_argument("--task-id", default="voice")
+    p_voice.add_argument("--trial", type=int, default=0)
+    _add_optics_flags(p_voice)
 
     p_bench = sub.add_parser("bench", help="Run the benchmark suite against FixtureApp")
     p_bench.add_argument("--suite", choices=("a", "b", "all"), default="b")
@@ -197,8 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--live", action="store_true", default=False,
                          help="Live: real Fireworks planner + native bridge dispatch")
     p_bench.add_argument("--model", default="ultrafast",
-                         help="Planner model for --live/--sim-display"
-                              " (ultrafast|standard|kimi|auto)")
+                         help=f"Planner model for --live/--sim-display ({_MODEL_HELP})")
     p_bench.add_argument("--fanout", choices=("auto", "1", "3"), default="auto")
     p_bench.add_argument("--wire-mode", choices=WIRE_MODES, default=None)
     p_bench.add_argument("--vision-mode", choices=VISION_MODES, default=None,
@@ -206,6 +291,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--sim-display", action="store_true", default=False,
                          help="Real Fireworks planner through FixtureApp's simulated "
                               "bridge (model timings/costs real; display simulated)")
+    p_bench.add_argument("--no-prune-ax", action="store_true", default=False,
+                         help="Disable query-aware AX tree compression")
     p_bench.add_argument("--allow-app", action="append", default=None)
     p_bench.add_argument("--port", type=int, default=None)
     p_bench.add_argument("--seed", type=int, default=7)
@@ -234,17 +321,21 @@ def main(argv: list[str] | None = None) -> int:
     _add_optics_flags(p_sweep)
 
     p_real = sub.add_parser(
-        "real-bench", help="Run Suite C real native macOS app benchmarks (R1-R6)")
+        "real-bench", help="Run Suite C real native macOS app benchmarks (R1-R10)")
     p_real.add_argument("--tasks", default=None,
-                        help="Comma-separated Suite C task filter (R1,R2,R3,R4,R5,R6)")
+                        help="Comma-separated Suite C task filter (R1..R10)")
     p_real.add_argument("--trials", type=int, default=1)
     p_real.add_argument("--dry-run", action="store_true", default=False,
                         help="Dry-run via mock bridge (default)")
     p_real.add_argument("--live", action="store_true", default=False,
                         help="Live macOS app execution via native bridge")
-    p_real.add_argument("--model", default="ultrafast")
+    p_real.add_argument("--model", default="ultrafast", help=_MODEL_HELP)
     p_real.add_argument("--fanout", choices=("auto", "1", "3"), default="auto")
     p_real.add_argument("--vision-mode", choices=VISION_MODES, default=None)
+    p_real.add_argument("--no-prune-ax", action="store_true", default=False,
+                        help="Disable query-aware AX tree compression")
+    p_real.add_argument("--save-redaction-proof", default=None,
+                        help="Write annotated R6 BGRA redaction proof PNG to this path")
     p_real.add_argument("--config", default="real-apps-ultrafast")
     p_real.add_argument("--out-dir", default=None, help="JSONL output directory")
     _add_optics_flags(p_real)
@@ -257,6 +348,10 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if args.command == "run":
         code, result = asyncio.run(_run_task(args))
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return code
+    if args.command == "voice":
+        code, result = asyncio.run(_run_voice(args))
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return code
     if args.command == "bench":
@@ -293,6 +388,7 @@ async def _run_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "suite": args.suite, "tasks": tasks, "trials": args.trials, "config": config,
         "dry_run": dry_run, "live": live, "sim_display": sim_display, "model": args.model,
         "fanout": args.fanout, "wire_mode": args.wire_mode, "vision_mode": args.vision_mode,
+        "prune_ax": not bool(getattr(args, "no_prune_ax", False)),
         "out_dir": Path(args.out_dir) if args.out_dir else None,
         "port": args.port, "seed": args.seed, "report": args.report,
         "hud": bool(args.hud), "on_event": _make_ticker(args),
@@ -352,10 +448,13 @@ async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]
     if live and not os.environ.get("FIREWORKS_API_KEY"):
         return 2, {"ok": False, "error": "FIREWORKS_API_KEY is not set (--live needs it)"}
     tasks = [t.strip().upper() for t in (args.tasks or "").split(",") if t.strip()] or None
+    proof = Path(args.save_redaction_proof) if args.save_redaction_proof else None
     kw = _supported_kwargs(run_real_bench, {
         "tasks": tasks, "trials": args.trials, "config": args.config,
         "dry_run": dry_run, "live": live, "model": args.model, "fanout": args.fanout,
         "vision_mode": args.vision_mode, "hud": bool(args.hud),
+        "prune_ax": not bool(getattr(args, "no_prune_ax", False)),
+        "save_redaction_proof": proof,
         "on_event": _make_ticker(args),
         "out_dir": Path(args.out_dir) if args.out_dir else None,
     })

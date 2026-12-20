@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -1145,3 +1146,264 @@ def test_live_fireworks_dry_run_smoke():
     assert any(r.get("model_served") for r in result.records)
     assert any((r.get("prompt_tokens") or 0) > 0 for r in result.records)
     assert any((r.get("t4_ttft_ms") or 0) > 0 for r in result.records)
+
+
+# ---------------------------------------------------------------------------
+# 8. Pillar 1 (AX pruning & adaptive router) + Pillar 3 (voice CLI & mic)
+# ---------------------------------------------------------------------------
+
+
+def _dense_ax_tree(n: int = 80) -> list[dict[str, Any]]:
+    nodes = [ax_el(i, "AXStaticText", f"Sidebar item {i}") for i in range(1, n - 2)]
+    nodes.append(ax_el(n - 2, "AXButton", "Export Report"))
+    nodes.append(ax_el(n - 1, "AXSecureTextField", "Master Password"))
+    nodes.append(ax_el(n, "AXButton", "Delete Permanently"))
+    return nodes
+
+
+def test_planner_prune_ax_integration_and_disable_flag():
+    dense = _dense_ax_tree(80)
+    planner_on, client_on = make_planner(
+        lambda req: httpx.Response(200, content=b""),
+        decisions=DECISIONS,
+        prune_ax=True,
+        max_ax_elements=25,
+    )
+    planner_off, client_off = make_planner(
+        lambda req: httpx.Response(200, content=b""),
+        decisions=DECISIONS,
+        prune_ax=False,
+        max_ax_elements=25,
+    )
+
+    async def run():
+        frame = {"app": "System Settings", "ax": dense, "modal_open": False}
+        p_on = await planner_on.prepare("Click Export Report", frame=frame)
+        p_off = await planner_off.prepare("Click Export Report", frame=frame)
+        return p_on, p_off
+
+    try:
+        p_on, p_off = asyncio.run(run())
+    finally:
+        asyncio.run(client_on.aclose())
+        asyncio.run(client_off.aclose())
+
+    assert p_on.ax_stats is not None
+    assert p_on.ax_stats["ax_raw_count"] == 80
+    assert p_on.ax_stats["ax_pruned_count"] <= 25
+    assert p_on.ax_stats["ax_reduction_pct"] >= 68.0
+    prompt_on = p_on.messages[1]["content"][0]["text"]
+    assert '[78] AXButton "Export Report"' in prompt_on
+    assert '[79] AXSecureTextField "Master Password"' in prompt_on
+    assert '[80] AXButton "Delete Permanently"' in prompt_on
+
+    assert p_off.ax_stats is not None
+    assert p_off.ax_stats["ax_raw_count"] == 80
+    assert p_off.ax_stats["ax_pruned_count"] == 80
+    assert p_off.ax_stats["ax_reduction_pct"] == 0.0
+    prompt_off = p_off.messages[1]["content"][0]["text"]
+    assert "AX tree (80 elements):" in prompt_off
+
+
+def test_planner_and_orchestrator_adaptive_and_cost_first_routing():
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen_models.append(payload["model"])
+        chunks = [content_chunk('CLICK_AX 7\nDONE "ok"\n'), usage_chunk()]
+        return httpx.Response(200, content=sse_bytes(chunks))
+
+    planner_cost, c1 = make_planner(handler, decisions=DECISIONS, model="cost-first")
+    planner_adapt, c2 = make_planner(handler, decisions=DECISIONS, model="adaptive")
+    assert planner_cost.route_policy == "cost_first"
+    assert planner_adapt.route_policy == "adaptive"
+    assert planner_cost.model == DECISIONS["primary_ultrafast_model"]
+    assert planner_adapt.model == DECISIONS["primary_ultrafast_model"]
+
+    events: list[dict[str, Any]] = []
+
+    async def run():
+        async with MockBridgeClient(dry_run=True) as bridge:
+            bridge.inject_frame(ax=[ax_el(7, "AXButton", "Save")])
+            orch_cost = Orchestrator(
+                planner=planner_cost, bridge=bridge, dry_run=True,
+                max_epochs=2, on_event=events.append,
+            )
+            r_cost = await orch_cost.run("Click Save")
+            orch_adapt = Orchestrator(
+                planner=planner_adapt, bridge=bridge, dry_run=True,
+                max_epochs=2, on_event=events.append,
+            )
+            r_adapt = await orch_adapt.run("Click Save")
+            return r_cost, r_adapt
+
+    try:
+        r_cost, r_adapt = asyncio.run(run())
+    finally:
+        asyncio.run(c1.aclose())
+        asyncio.run(c2.aclose())
+
+    assert r_cost.status == "done" and r_adapt.status == "done"
+    assert seen_models[0] == DECISIONS["standard_baseline_model"]
+    assert seen_models[1] == DECISIONS["primary_ultrafast_model"]
+    assert r_cost.records[0]["route_reason"] == "routine_ax_fast"
+    assert r_cost.records[0]["ax_raw_count"] == 1
+    assert r_cost.records[0]["ax_pruned_count"] == 1
+    assert isinstance(r_cost.records[0]["router_ms"], float)
+    assert any(ev.get("route_reason") == "routine_ax_fast" for ev in events)
+
+
+def test_asr_record_mic_wav_rec_ffmpeg_and_missing_error(tmp_path, monkeypatch):
+    from skydive_lite import asr
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        Path(cmd[-4] if "trim" in cmd else cmd[-1]).write_bytes(b"RIFF")
+
+        class _Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Proc()
+
+    monkeypatch.setattr(asr.subprocess, "run", fake_run)
+    monkeypatch.setattr(asr, "_find_exec", lambda cands: "/usr/bin/rec" if "rec" in cands else None)
+    out_rec = asr.record_mic_wav(tmp_path / "rec.wav", seconds=2.5)
+    assert out_rec.exists()
+    assert calls[-1][:3] == ["/usr/bin/rec", "-q", "-r"]
+    assert calls[-1][-2:] == ["0", "2.5"]
+
+    monkeypatch.setattr(
+        asr, "_find_exec", lambda cands: "/usr/bin/ffmpeg" if "ffmpeg" in cands else None
+    )
+    out_ff = asr.record_mic_wav(tmp_path / "ff.wav", seconds=3.0)
+    assert out_ff.exists()
+    assert calls[-1][0] == "/usr/bin/ffmpeg" and "-ar" in calls[-1]
+
+    monkeypatch.setattr(asr, "_find_exec", lambda cands: None)
+    with pytest.raises(RuntimeError, match="brew install sox"):
+        asr.record_mic_wav(tmp_path / "none.wav", seconds=2.0)
+
+
+def test_cli_voice_wav_mock_bridge_and_ticker(tmp_path, monkeypatch, capsys):
+    from skydive_lite import asr
+    from skydive_lite.cli import format_ansi_ticker
+    from skydive_lite.cli import main as cli_main
+
+    wav = tmp_path / "scroll_down.wav"
+    wav.write_bytes(b"RIFF")
+    monkeypatch.setattr(
+        asr,
+        "transcribe_wav",
+        lambda path, backend="auto": asr.Transcript("scroll down", "stub", 4.2, None),
+    )
+
+    code = cli_main([
+        "voice", "--wav", str(wav), "--mock-bridge", "--model", "adaptive",
+        "--no-prune-ax", "--pretty",
+    ])
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["dry_run"] is True
+    assert payload["status"] == "done"
+    assert payload["final_text"] == "fastpath"
+    assert payload["transcript"]["text"] == "scroll down"
+    assert payload["t1_asr_ms"] == 4.2
+    assert "[VOICE]" in captured.err and "[FASTPATH]" in captured.err
+
+    line = format_ansi_ticker(
+        {
+            "event": "action", "action": "CLICK_AX 7", "dry_run": True,
+            "t2_obs_ms": 5.0, "t3_net_ms": 40.0, "t4_ttft_ms": 120.0, "t5_action_ms": 12.0,
+            "ax_raw_count": 80, "ax_pruned_count": 25, "route_reason": "routine_ax_fast",
+        },
+        color=False,
+    )
+    assert "AX 80->25" in line and "routine_ax_fast" in line
+
+
+def test_orchestrator_adaptive_router_dense_ax_prunes_and_escalates_fanout():
+    def handler(request: httpx.Request) -> httpx.Response:
+        chunks = [content_chunk('CLICK_AX 78\nDONE "exported"\n'), usage_chunk()]
+        return httpx.Response(200, content=sse_bytes(chunks))
+
+    planner, client = make_planner(
+        handler, decisions=DECISIONS, model="adaptive", prune_ax=True, max_ax_elements=25,
+    )
+    dense = _dense_ax_tree(80)
+
+    async def run():
+        async with MockBridgeClient(dry_run=True) as bridge:
+            bridge.inject_frame(ax=dense, modal_open=True)
+            orch = Orchestrator(planner=planner, bridge=bridge, dry_run=True, max_epochs=2)
+            return await orch.run("Click Export Report")
+
+    try:
+        result = asyncio.run(run())
+    finally:
+        asyncio.run(client.aclose())
+
+    assert result.status == "done"
+    rec = result.records[0]
+    assert rec["route_reason"] == "high_entropy_fanout"
+    assert rec["fanout_k"] == 3
+    assert rec["ax_raw_count"] == 80
+    assert rec["ax_pruned_count"] <= 25
+    assert rec["ax_reduction_pct"] >= 68.0
+
+
+def test_cli_voice_missing_recorder_and_real_bench_flags(tmp_path, monkeypatch, capsys):
+    from bench import real_apps
+    from skydive_lite import asr
+    from skydive_lite.cli import main as cli_main
+
+    monkeypatch.setattr(asr, "_find_exec", lambda cands: None)
+    code = cli_main(["voice", "--seconds", "1", "--mock-bridge"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert out["ok"] is False and out["dry_run"] is True
+    assert "brew install sox" in out["error"]
+
+    seen: dict[str, Any] = {}
+
+    async def fake_real_bench(
+        *,
+        tasks=None,
+        trials=1,
+        config="real-apps-ultrafast",
+        dry_run=True,
+        live=False,
+        model="ultrafast",
+        fanout="auto",
+        vision_mode=None,
+        hud=False,
+        prune_ax=True,
+        save_redaction_proof=None,
+        on_event=None,
+        out_dir=None,
+    ):
+        seen.update({
+            "tasks": tasks, "model": model, "prune_ax": prune_ax,
+            "save_redaction_proof": save_redaction_proof, "dry_run": dry_run,
+        })
+        return {"path": str(tmp_path / "out.jsonl"), "n": 0, "summary": {}}
+
+    monkeypatch.setattr(real_apps, "run_real_bench", fake_real_bench)
+    proof = tmp_path / "proof.png"
+    rc = cli_main([
+        "real-bench", "--tasks", "R6", "--model", "adaptive",
+        "--no-prune-ax", "--save-redaction-proof", str(proof),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["ok"] is True
+    assert seen["tasks"] == ["R6"]
+    assert seen["model"] == "adaptive"
+    assert seen["prune_ax"] is False
+    assert seen["save_redaction_proof"] == proof
+    assert seen["dry_run"] is True

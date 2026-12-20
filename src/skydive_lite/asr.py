@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,18 +29,28 @@ _MODEL_CANDIDATES = (
     "~/.cache/whisper/ggml-base.en.bin", "~/.cache/whisper/ggml-small.en.bin",
     "~/.cache/whisper/ggml-tiny.en.bin", "~/.cache/whisper.cpp/ggml-base.en.bin",
 )
+_REC_CANDIDATES = ("rec", "/opt/homebrew/bin/rec", "/usr/local/bin/rec")
+_SOX_CANDIDATES = ("sox", "/opt/homebrew/bin/sox", "/usr/local/bin/sox")
+_FFMPEG_CANDIDATES = ("ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
 _SEGMENT_RE = re.compile(r"\[[\d:.]+\s*-->\s*[\d:.]+\]\s*(.*)")
 # The stub must never invent content: it only maps the known committed fixture.
 _STUB_TRANSCRIPTS = {T8_WAV_NAME: T8_PHRASE}
 
 
-def _find_whisper_bin() -> str | None:
-    for cand in _WHISPER_BIN_CANDIDATES:
-        path = shutil.which(cand) if "/" not in cand else (cand if os.access(cand, os.X_OK)
-                                                           else None)
+def _find_exec(candidates: tuple[str, ...]) -> str | None:
+    for cand in candidates:
+        path = (
+            shutil.which(cand)
+            if "/" not in cand
+            else (cand if os.access(cand, os.X_OK) else None)
+        )
         if path:
             return path
     return None
+
+
+def _find_whisper_bin() -> str | None:
+    return _find_exec(_WHISPER_BIN_CANDIDATES)
 
 
 def _find_whisper_model() -> Path | None:
@@ -69,6 +80,37 @@ def asr_status() -> dict[str, Any]:
                  "deterministic stub" if binary else
                  "no local ASR binary — using deterministic stub"),
     }
+
+
+def record_mic_wav(out_path: str | Path, seconds: float = 4.0) -> Path:
+    """Record 16 kHz mono 16-bit PCM WAV from the default microphone via sox/rec or ffmpeg."""
+    if seconds <= 0:
+        raise ValueError(f"seconds must be positive, got {seconds!r}")
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dur = f"{float(seconds):g}"
+    if (rec := _find_exec(_REC_CANDIDATES)) is not None:
+        cmd = [rec, "-q", "-r", "16000", "-c", "1", "-b", "16", str(out), "trim", "0", dur]
+    elif (sox := _find_exec(_SOX_CANDIDATES)) is not None:
+        cmd = [sox, "-q", "-d", "-r", "16000", "-c", "1", "-b", "16", str(out), "trim", "0", dur]
+    elif (ffmpeg := _find_exec(_FFMPEG_CANDIDATES)) is not None:
+        if sys.platform == "darwin":
+            cmd = [ffmpeg, "-y", "-f", "avfoundation", "-i", ":0", "-t", dur,
+                   "-ar", "16000", "-ac", "1", str(out)]
+        else:
+            cmd = [ffmpeg, "-y", "-f", "alsa", "-i", "default", "-t", dur,
+                   "-ar", "16000", "-ac", "1", str(out)]
+    else:
+        raise RuntimeError(
+            "No local audio recorder found. Install sox (brew install sox) or pass --wav <path>."
+        )
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=max(15.0, float(seconds) + 15.0), check=False,
+    )
+    if proc.returncode != 0 or not out.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()[:240]
+        raise RuntimeError(f"microphone recording failed (exit {proc.returncode}): {detail}")
+    return out
 
 
 def ensure_t8_wav(path: str | Path | None = None) -> Path | None:
