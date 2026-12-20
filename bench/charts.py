@@ -13,12 +13,22 @@ from pathlib import Path
 from typing import Any
 
 CONFIG_ORDER = (
+    "live-system1-mlx", "live-system1-lexical",
+    "live-ultrafast", "live-standard", "live-vlm2stage", "live-adaptive",
     "deepseek-standard-fan1", "deepseek-ultrafast-fan1", "deepseek-ultrafast-fan3",
     "deepseek-ultrafast-vlm2stage", "deepseek-ultrafast-unguided",
     "nexus-auto-fireworks", "kimi-ultrafast-fan1",
     "real-apps-standard", "real-apps-ultrafast", "real-apps-ultrafast-fan3",
     "real-apps-vlm2stage", "real-apps-adaptive", "real-apps-kimi",
 )
+CONFIG_ACCENTS: dict[str, str] = {
+    "live-system1-mlx": "#10b981",
+    "live-system1-lexical": "#06b6d4",
+    "live-ultrafast": "#2563eb",
+    "live-standard": "#64748b",
+    "live-vlm2stage": "#d97706",
+    "live-adaptive": "#7c3aed",
+}
 REAL_APP_LABELS = {
     "R1": "R1 Calculator", "R2": "R2 TextEdit", "R3": "R3 Notes", "R4": "R4 Safari CRM",
     "R5": "R5 Finder", "R6": "R6 Safari Vault", "R7": "R7 3-App Flow",
@@ -30,6 +40,10 @@ STAGES = (
     ("t5_action_ms", "Action (t5)", "#ef4444"), ("t6_feedback_ms", "Feedback (t6)", "#94a3b8"),
 )
 PALETTE = ("#2563eb", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#475569")
+
+
+def _config_color(config: str, index: int) -> str:
+    return CONFIG_ACCENTS.get(config, PALETTE[index % len(PALETTE)])
 
 
 @dataclass(frozen=True)
@@ -215,11 +229,33 @@ def _fmt_outlier(ms: float) -> str:
     return f"→ {ms / 1000.0:.1f}s" if ms >= 1000.0 else f"→ {ms:.0f}ms"
 
 
+def _stage_breakdown_label(stage_medians_ms: dict[str, float]) -> str:
+    parts: list[str] = []
+    asr = stage_medians_ms.get("t1_asr_ms", 0.0)
+    obs = stage_medians_ms.get("t2_obs_ms", 0.0)
+    net = stage_medians_ms.get("t3_net_ms", 0.0)
+    ttft = stage_medians_ms.get("t4_ttft_ms", 0.0)
+    act = stage_medians_ms.get("t5_action_ms", 0.0)
+    if asr > 0:
+        parts.append(f"asr={asr:.0f}ms")
+    parts.append(f"obs={obs:.0f}ms")
+    if net > 0:
+        parts.append(f"net={net:.0f}ms")
+    parts.append(f"ttft={ttft:.0f}ms")
+    parts.append(f"act={act:.0f}ms")
+    return " · ".join(parts)
+
+
 def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
-    """Render Standard vs Ultra-fast six-clock Latency Waterfall SVG with 500ms target."""
-    w, pl, pr, top, rh = 1080, 248, 286, 82, 62
+    """Render six-clock Latency Waterfall SVG with 500ms target and stage breakdowns."""
+    w, pl, pr, top, rh = 1080, 248, 286, 82, 66
     pw, h = w - pl - pr, max(240, top + max(1, len(summaries)) * rh + 82)
-    title = "Skydive-Lite — Six-Clock Latency Waterfall (Standard vs Ultra-Fast)"
+    has_sys1 = any("system1" in s.config for s in summaries)
+    title = (
+        "Skydive-Lite — Six-Clock Latency Waterfall (System-1 vs Ultra-Fast)"
+        if has_sys1
+        else "Skydive-Lite — Six-Clock Latency Waterfall (Standard vs Ultra-Fast)"
+    )
     sub = "Median stages (t1–t6) + t5_action p50/p95/p99 | Honest counts incl. 429s/timeouts"
     if not summaries:
         return _svg(w, h, title, sub, [_el("text", "No records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501
@@ -242,9 +278,19 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
         _el("text", "500ms Target", x=tx + 5, y=top - 9, class_="sm", fill="#059669", font_weight=700),  # noqa: E501
     ])
     for i, s in enumerate(summaries):
-        y, cy = top + i * rh, top + i * rh + 26
-        if i % 2:
-            body.append(_el("rect", x=14, y=y, width=w - 28, height=rh, fill="#f8fafc", rx=4))
+        y, cy = top + i * rh, top + i * rh + 25
+        accent = _config_color(s.config, i)
+        if s.config == "live-system1-mlx":
+            row_fill: str | None = "#ecfdf5"
+        elif s.config == "live-system1-lexical":
+            row_fill = "#ecfeff"
+        elif i % 2:
+            row_fill = "#f8fafc"
+        else:
+            row_fill = None
+        if row_fill is not None:
+            body.append(_el("rect", x=14, y=y, width=w - 28, height=rh, fill=row_fill, rx=4))
+        body.append(_el("rect", x=14, y=y + 8, width=4, height=rh - 16, rx=2, fill=accent))
         et = f"n={s.total_trials} err={s.err_count} (429:{s.rate_limit_count},to:{s.timeout_count})"
         body.extend([
             _el("text", s.config, x=pl - 12, y=cy + 3, text_anchor="end", class_="lbl"),
@@ -259,9 +305,9 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
             for key, _, color in STAGES:
                 seg = s.stage_medians_ms.get(key, 0.0)
                 if seg > 0:
-                    op = 0.55 if key == "t6_feedback_ms" else 0.92
-                    bw = round(max(1.0, sx(cur + seg) - sx(cur)), 1)
-                    body.append(_el("rect", x=sx(cur), y=y + 14, width=bw, height=22, fill=color, fill_opacity=op))  # noqa: E501
+                    op = 0.55 if key == "t6_feedback_ms" else 0.94
+                    bw = round(max(1.5, sx(cur + seg) - sx(cur)), 1)
+                    body.append(_el("rect", x=sx(cur), y=y + 13, width=bw, height=22, rx=1.5, fill=color, fill_opacity=op))  # noqa: E501
                     cur += seg
             x50, x95 = sx(s.p50_ms), sx(s.p95_ms or s.p50_ms)
             clipped = s.p99_ms is not None and s.p99_ms > x_max
@@ -278,6 +324,7 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
             body.extend([
                 _el("polygon", points=dia, fill="#0f172a"),
                 _el("circle", cx=x95, cy=cy, r=3.8, fill="#fff", stroke="#0f172a", stroke_width=1.6),  # noqa: E501
+                _el("text", _stage_breakdown_label(s.stage_medians_ms), x=pl + 2, y=y + 53, class_="sm"),  # noqa: E501
             ])
             stats = f"p50={s.p50_ms:.0f} | p95={s.p95_ms:.0f} | p99={s.p99_ms:.0f}ms"
         meta = f"succ={s.success_pct:.1f}% | safe={s.safety_pct:.1f}% | mal={s.malformed_pct:.1f}%"
@@ -322,7 +369,7 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
         body.append(_el("polyline", points=pts, fill="none", stroke="#2563eb", stroke_width=2.2, stroke_dasharray="6,4"))  # noqa: E501
     placed: list[tuple[float, float]] = []
     for i, s in enumerate(summaries):
-        x, y, col = sx(s.cost_per_task_usd), sy(s.success_pct), PALETTE[i % len(PALETTE)]
+        x, y, col = sx(s.cost_per_task_usd), sy(s.success_pct), _config_color(s.config, i)
         if s.config in fnames:
             body.append(_el("circle", cx=x, cy=y, r=11, fill="#2563eb", fill_opacity=0.14, stroke="#2563eb", stroke_width=1.5))  # noqa: E501
         body.append(_el("circle", cx=x, cy=y, r=6.5, fill=col, stroke="#ffffff", stroke_width=1.8))
@@ -406,7 +453,7 @@ def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
         for ci, cfg in enumerate(configs):
             rows = grouped.get((tid, cfg), [])
             by = gy + 7 + ci * (bar_h + 4)
-            col = PALETTE[ci % len(PALETTE)]
+            col = _config_color(cfg, ci)
             if not rows:
                 continue
             med = cell_med.get((tid, cfg))
@@ -427,7 +474,7 @@ def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
     for ci, cfg in enumerate(configs):
         lx = 24 + ci * min(210, (w - 48) // max(1, len(configs)))
         body.extend([
-            _el("rect", x=lx, y=ly - 10, width=12, height=12, rx=2, fill=PALETTE[ci % len(PALETTE)]),  # noqa: E501
+            _el("rect", x=lx, y=ly - 10, width=12, height=12, rx=2, fill=_config_color(cfg, ci)),
             _el("text", cfg, x=lx + 16, y=ly, class_="sm"),
         ])
     return _svg(w, h, title, sub, body)

@@ -149,18 +149,23 @@ def _add_system1_flags(subparser: argparse.ArgumentParser) -> None:
         help="Localhost OpenAI-compatible URL for --system1 openai-compat",
     )
     subparser.add_argument(
+        "--system1-adapter", default=None,
+        help="Optional LoRA adapter path/directory for local --system1 mlx scorer",
+    )
+    subparser.add_argument(
         "--system1-threshold", type=float, default=DEFAULT_CONFIDENCE_THRESHOLD,
         help="Calibrated confidence threshold (0-1) required before System-1 dispatches",
     )
 
 
 def _build_system1(args: argparse.Namespace) -> Any:
-    return create_system1(
-        getattr(args, "system1", "off"),
-        model=getattr(args, "system1_model", None),
-        base_url=getattr(args, "system1_url", None),
-        threshold=float(getattr(args, "system1_threshold", DEFAULT_CONFIDENCE_THRESHOLD)),
-    )
+    kw = _supported_kwargs(create_system1, {
+        "model": getattr(args, "system1_model", None),
+        "base_url": getattr(args, "system1_url", None),
+        "adapter_path": getattr(args, "system1_adapter", None),
+        "threshold": float(getattr(args, "system1_threshold", DEFAULT_CONFIDENCE_THRESHOLD)),
+    })
+    return create_system1(getattr(args, "system1", "off"), **kw)
 
 
 async def _doctor(binary: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -320,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     p_voice.add_argument("--task-id", default="voice")
     p_voice.add_argument("--trial", type=int, default=0)
     _add_optics_flags(p_voice)
+    _add_system1_flags(p_voice)
 
     p_bench = sub.add_parser("bench", help="Run the benchmark suite against FixtureApp")
     p_bench.add_argument("--suite", choices=("a", "b", "all"), default="b")
@@ -370,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sweep.add_argument("--charts-dir", default=None, help="Output SVG charts directory")
     p_sweep.add_argument("--seed", type=int, default=7)
     _add_optics_flags(p_sweep)
+    _add_system1_flags(p_sweep)
 
     p_real = sub.add_parser(
         "real-bench", help="Run Suite C real native macOS app benchmarks (R1-R10)")
@@ -479,6 +486,10 @@ async def _run_sweep(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             live, fallback = False, (
                 f"doctor_not_ok: screen_recording_ok={info.get('screen_recording_ok')} "
                 f"accessibility_ok={info.get('accessibility_ok')}")
+    try:
+        system1 = _build_system1(args)
+    except Exception as exc:  # noqa: BLE001
+        return 2, {"ok": False, "error": str(exc)}
     kw = _supported_kwargs(run_sweep, {
         "suite_a_trials": args.suite_a_trials, "suite_b_trials": args.suite_b_trials,
         "live": live, "include_kimi": bool(args.include_kimi),
@@ -487,11 +498,17 @@ async def _run_sweep(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "report_out": Path(args.report_out) if args.report_out else None,
         "charts_dir": Path(args.charts_dir) if args.charts_dir else None,
         "seed": args.seed, "hud": bool(args.hud), "on_event": _make_ticker(args),
+        "system1": system1,
     })
     try:
+        if system1 is not None and hasattr(system1, "warmup"):
+            await system1.warmup()
         result = await run_sweep(**kw)
     except Exception as exc:  # noqa: BLE001 - surface any sweep failure as JSON
         return 1, {"ok": False, "error": str(exc)}
+    finally:
+        if system1 is not None:
+            await system1.aclose()
     out: dict[str, Any] = {"ok": True, "live": live,
                            "display_mode": "live" if live else "simulated",
                            "label": "[simulated-display]" if not live else "[live-display]"}
