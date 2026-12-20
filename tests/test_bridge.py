@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from skydive_lite.bridge_client import BridgeClient, MockBridgeClient, bridge_binary
+from skydive_lite.bridge_client import (
+    DEFAULT_SOURCE,
+    BridgeClient,
+    MockBridgeClient,
+    bridge_binary,
+)
 from skydive_lite.cli import main as cli_main
 
 BINARY = bridge_binary()
@@ -489,3 +495,237 @@ def test_mock_bridge_records_hud_and_hud_banner():
         }
 
     asyncio.run(run())
+
+
+@REQUIRES_MACOS_BRIDGE
+def test_socket_ax_snapshot_returns_ax_only_frame():
+    async def run():
+        async with BridgeClient(dry_run=True) as client:
+            resp = await client.ax_snapshot(timeout=5.0)
+            assert resp["type"] == "frame"
+            assert resp.get("ax_only") is True
+            assert resp.get("jpeg_b64") == ""
+            assert isinstance(resp["redacted_count"], int)
+            assert isinstance(resp["ax"], list)
+            assert len(resp["ax"]) <= 120
+
+    asyncio.run(run())
+
+
+def test_unix_socket_ax_snapshot_drains_stale_frames_preserves_halt():
+    """ax_snapshot() returns ax_only=True, jpeg_b64='', drains stale frames, and keeps halt/ack."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        sock_path = Path(td) / "axsnap.sock"
+        stale_sent = asyncio.Event()
+        seen_types: list[str] = []
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                for seq in (1, 2):
+                    stale = {"type": "frame", "seq": seq, "app": "OldApp", "jpeg_b64": "OLD",
+                             "ax": []}
+                    writer.write(json.dumps(stale).encode() + b"\n")
+                writer.write(
+                    json.dumps({"type": "halt", "reason": "esc_esc", "ts_ns": 77}).encode() + b"\n"
+                )
+                writer.write(
+                    json.dumps(
+                        {"type": "ack", "cmd_id": "prev", "dry_run": True, "ok": True,
+                         "detail": "dry_run"}
+                    ).encode()
+                    + b"\n"
+                )
+                await writer.drain()
+                stale_sent.set()
+                while line := await reader.readline():
+                    cmd = json.loads(line.decode())
+                    seen_types.append(str(cmd.get("type")))
+                    if cmd.get("type") == "ax_snapshot":
+                        fresh = {
+                            "type": "frame",
+                            "seq": 10,
+                            "pts_ns": 1234,
+                            "width": 1512,
+                            "height": 982,
+                            "scale": 2.0,
+                            "app": "Calculator",
+                            "bundle_id": "com.apple.calculator",
+                            "modal_open": False,
+                            "redacted_count": 0,
+                            "jpeg_b64": "",
+                            "ax": [
+                                {"id": 1, "role": "AXButton", "title": "7",
+                                 "box": [100, 200, 150, 250]}
+                            ],
+                            "ax_only": True,
+                        }
+                        writer.write(json.dumps(fresh).encode() + b"\n")
+                        await writer.drain()
+            finally:
+                writer.close()
+
+        async def run():
+            server = await asyncio.start_unix_server(handle, path=str(sock_path))
+            try:
+                async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
+                    await stale_sent.wait()
+                    for _ in range(50):
+                        if len(client.events) >= 4:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert len(client.events) >= 4
+                    frame = await client.ax_snapshot(timeout=3.0)
+                    assert frame["type"] == "frame"
+                    assert frame["seq"] == 10
+                    assert frame["ax_only"] is True
+                    assert frame["jpeg_b64"] == ""
+                    assert frame["ax"][0]["title"] == "7"
+                    # Both non-frame events must be preserved in arrival order.
+                    ev1 = await client.next_event(timeout=1.0)
+                    ev2 = await client.next_event(timeout=1.0)
+                    assert ev1 == {"type": "halt", "reason": "esc_esc", "ts_ns": 77}
+                    assert ev2["type"] == "ack" and ev2["cmd_id"] == "prev"
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(run())
+        assert seen_types == ["ax_snapshot"]
+
+
+def test_unix_socket_ax_snapshot_falls_back_on_unknown_type():
+    """Older bridges returning unknown_type for ax_snapshot seamlessly fall back to snapshot()."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        sock_path = Path(td) / "axfb.sock"
+        stale_sent = asyncio.Event()
+        seen_types: list[str] = []
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                writer.write(json.dumps({"type": "frame", "seq": 1, "ax": []}).encode() + b"\n")
+                writer.write(
+                    json.dumps({"type": "halt", "reason": "esc_esc", "ts_ns": 88}).encode() + b"\n"
+                )
+                await writer.drain()
+                stale_sent.set()
+                while line := await reader.readline():
+                    cmd = json.loads(line.decode())
+                    typ = str(cmd.get("type"))
+                    seen_types.append(typ)
+                    if typ == "ax_snapshot":
+                        err = {"type": "error", "code": "unknown_type", "detail": "ax_snapshot"}
+                        writer.write(json.dumps(err).encode() + b"\n")
+                    elif typ == "snapshot":
+                        full = {
+                            "type": "frame",
+                            "seq": 2,
+                            "app": "LegacyApp",
+                            "jpeg_b64": "/9j/fake",
+                            "ax": [{"id": 1, "role": "AXButton", "title": "OK"}],
+                        }
+                        writer.write(json.dumps(full).encode() + b"\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def run():
+            server = await asyncio.start_unix_server(handle, path=str(sock_path))
+            try:
+                async with BridgeClient(socket_path=sock_path, dry_run=True) as client:
+                    await stale_sent.wait()
+                    for _ in range(50):
+                        if len(client.events) >= 2:
+                            break
+                        await asyncio.sleep(0.01)
+                    frame = await client.ax_snapshot(timeout=3.0)
+                    assert frame["type"] == "frame"
+                    assert frame["seq"] == 2
+                    assert frame["jpeg_b64"] == "/9j/fake"
+                    ev = await client.next_event(timeout=1.0)
+                    assert ev == {"type": "halt", "reason": "esc_esc", "ts_ns": 88}
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(run())
+        assert seen_types == ["ax_snapshot", "snapshot"]
+
+
+def test_mock_bridge_ax_snapshot_and_call_recording():
+    async def run():
+        mock = await MockBridgeClient(
+            frame={
+                "type": "frame",
+                "seq": 3,
+                "app": "Notes",
+                "bundle_id": "com.apple.Notes",
+                "modal_open": False,
+                "redacted_count": 0,
+                "jpeg_b64": "REAL_JPEG_DATA",
+                "ax": [{"id": 1, "role": "AXButton", "title": "New"}],
+            }
+        ).start()
+        ax_frame = await mock.ax_snapshot()
+        assert ax_frame["type"] == "frame"
+        assert ax_frame["ax_only"] is True
+        assert ax_frame["jpeg_b64"] == ""
+        assert ax_frame["ax"] == [{"id": 1, "role": "AXButton", "title": "New"}]
+        # Underlying _frame must remain intact for a subsequent full pixel snapshot().
+        full_frame = await mock.snapshot()
+        assert full_frame["jpeg_b64"] == "REAL_JPEG_DATA"
+        assert "ax_only" not in full_frame
+        assert [c["type"] for c in mock.sent] == ["ax_snapshot", "snapshot"]
+
+    asyncio.run(run())
+
+
+def test_native_bridge_swift_ax_snapshot_adaptive_click_and_swift6_audit():
+    """Static audit of native/macos_bridge.swift for ax_snapshot, postClick, and Swift 6 safety."""
+    src = DEFAULT_SOURCE.read_text(encoding="utf-8")
+
+    # 1. ax_snapshot dispatch & zero-capture implementation
+    assert 'case "ax_snapshot": handleAxSnapshot()' in src
+    ax_fn_match = re.search(r"func handleAxSnapshot\(\) \{.*?\n\}", src, flags=re.DOTALL)
+    assert ax_fn_match is not None, "handleAxSnapshot() missing"
+    ax_fn = ax_fn_match.group(0)
+    assert "axSnapshot()" in ax_fn
+    assert "state.lock.withLock" in ax_fn
+    assert "state.seq += 1" in ax_fn
+    assert "state.axMap = snap.map" in ax_fn
+    assert '"ax_only": true' in ax_fn
+    assert '"jpeg_b64": ""' in ax_fn
+    assert '"redacted_count": snap.secureRects.count' in ax_fn
+    for forbidden in ("SCScreenshotManager", "encodeJPEG", "captureRef"):
+        assert forbidden not in ax_fn
+
+    # 2. Adaptive postClick dwell + same-spot double-click guard in State
+    assert "final class State: @unchecked Sendable" in src
+    assert "var lastClickPt: CGPoint? = nil" in src
+    assert "var lastClickNs: UInt64 = 0" in src
+    click_fn_match = re.search(
+        r"func postClick\(_ pt: CGPoint, clicks: Int\) \{.*?\n\}", src, flags=re.DOTALL
+    )
+    assert click_fn_match is not None, "postClick() missing"
+    click_fn = click_fn_match.group(0)
+    assert "state.lock.withLock" in click_fn
+    assert "state.lastClickPt" in click_fn
+    assert "state.lastClickNs" in click_fn
+    assert "12.0" in click_fn
+    assert "80_000_000" in click_fn
+    assert "usleep(3_000)" in click_fn
+    assert "usleep(6_000)" in click_fn
+    assert "usleep(20_000)" in click_fn
+    for old_sleep in ("usleep(8_000)", "usleep(12_000)", "usleep(15_000)"):
+        assert old_sleep not in click_fn
+
+    # 3. Swift 6.3+ concurrency discipline & hard safety invariants
+    assert "MainActor.assumeIsolated" in src
+    async_fn_match = re.search(r"func refreshFilterAsync\(\) async \{.*?\n    \}", src, re.DOTALL)
+    assert async_fn_match is not None
+    assert "lock.withLock" in async_fn_match.group(0)
+    assert "lock.lock()" not in async_fn_match.group(0)
+    # AXSecureTextField BGRA blackout & <600ms Esc-Esc kill-switch must remain intact
+    assert "AXSecureTextField" in src
+    assert "bytes[o] = 0; bytes[o + 1] = 0; bytes[o + 2] = 0; bytes[o + 3] = 255" in src
+    assert "600_000_000" in src
+
