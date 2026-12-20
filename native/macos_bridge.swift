@@ -316,10 +316,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
     func refreshFilterAsync() async {
         guard CGPreflightScreenCaptureAccess() else { return }
         guard let f = try? await makeSelfExcludingFilter() else { return }
-        lock.lock()
-        filter = f
-        let currentStream = stream
-        lock.unlock()
+        let currentStream: SCStream? = lock.withLock {
+            filter = f
+            return stream
+        }
         if let s = currentStream {
             do { try await s.updateContentFilter(f) } catch {}
         }
@@ -1068,14 +1068,18 @@ state.lock.lock(); state.hudDefault = hudDefault; state.lock.unlock()
 let app = NSApplication.shared
 _ = app.setActivationPolicy(.accessory)
 if hudDefault {
-    hud.prepare()
+    MainActor.assumeIsolated {
+        _ = hud.prepare()
+    }
 }
 startServer(args[socketIdx + 1])
 startEscTap()
 if CGPreflightScreenCaptureAccess() {
     let cap = Capture(); captureRef = cap; cap.start()
     if hudDefault {
-        hud.markFilterSynced()
+        MainActor.assumeIsolated {
+            hud.markFilterSynced()
+        }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 hud.ensureOnScreen()
