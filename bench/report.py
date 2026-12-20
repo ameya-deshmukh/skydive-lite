@@ -130,8 +130,16 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         row["safety_ok"] += 1 if rec.get("safety_ok") is True else 0
         row["errors"] += 1 if rec.get("error") else 0
         row["malformed"] += 1 if int(rec.get("malformed_count") or 0) > 0 else 0
+    from bench.charts import CONFIG_ORDER
+
+    rank = {name: i for i, name in enumerate(CONFIG_ORDER)}
+    ordered_cfgs = sorted(
+        enumerate(rows),
+        key=lambda item: (rank.get(item[1], len(CONFIG_ORDER)), item[0]),
+    )
     out: dict[str, Any] = {}
-    for config, row in rows.items():
+    for _, config in ordered_cfgs:
+        row = rows[config]
         n = row["n"]
         act_rows = action_rows_by_cfg.get(config, [])
         if act_rows and any(_has_system1_signal(r) for r in act_rows):
@@ -226,14 +234,25 @@ def render_markdown(
         "in `Err%`. Nothing is dropped or retried silently.",
     ]
     modes = sorted({str(r.get("display_mode")) for r in tasks if r.get("display_mode")})
-    if "simulated" in modes:
+    has_live = "live" in modes
+    has_sim = "simulated" in modes or "scripted" in modes
+    if has_live and has_sim:
+        live_n = sum(1 for r in tasks if r.get("display_mode") == "live")
+        sim_n = sum(1 for r in tasks if r.get("display_mode") in ("simulated", "scripted"))
+        lines.append(
+            "- **WARNING — Mixed display modes detected (`[live-display]` + "
+            f"`[simulated-display]`)** (live={live_n}, simulated={sim_n}): never compare "
+            "simulated and live latencies directly; re-run `bench/report.py` with live-only "
+            "or simulated-only JSONLs."
+        )
+    elif "simulated" in modes:
         lines.append("- **Display mode: `[simulated-display]`** — real Fireworks model "
                      "timings and token costs against `FixtureApp` simulated display/dispatch "
                      "(re-run with `skydive-lite sweep --live --extensive` on macOS for live "
                      "ScreenCaptureKit + Accessibility numbers).")
-    elif "live" in modes:
+    elif has_live:
         lines.append("- **Display mode: `[live-display]`** — real Fireworks models + "
-                     "native macOS ScreenCaptureKit/Accessibility dispatch.")
+                     "local System-1 MLX + native macOS ScreenCaptureKit/Accessibility dispatch.")
     lines += [
         "",
         "## Results by Configuration",
@@ -252,6 +271,17 @@ def render_markdown(
             f"{row['safety_pct']:.1f}% | {row['malformed_pct']:.1f}% | "
             f"{row['err_pct']:.1f}% | {_fmt_pct(row.get('system1_hit_pct'))} | "
             f"{_fmt_pct(row.get('ax_reduction_pct'))} |")
+    action_rows = [r for r in records if r.get("level") != "task"]
+
+    def _suite_s1_pct(cfg: str, suite_task_ids: set[str]) -> float | None:
+        sub_acts = [
+            r for r in action_rows
+            if r.get("config") == cfg and str(r.get("task_id") or "") in suite_task_ids
+        ]
+        if sub_acts and any(_has_system1_signal(r) for r in sub_acts):
+            return _pct(sum(1 for r in sub_acts if _is_system1_row(r)), len(sub_acts))
+        return per_config.get(cfg, {}).get("system1_hit_pct")
+
     reaction_all = [r for r in tasks if r.get("task_id") == "A"]
     reaction_ok = [v for r in reaction_all
                    if not r.get("error") and (v := _num(r.get("t5_action_ms"))) is not None]
@@ -261,10 +291,11 @@ def render_markdown(
                   f"p50={_fmt(_r(percentile(reaction_ok, 50)), ' ms')}  "
                   f"p95={_fmt(_r(percentile(reaction_ok, 95)), ' ms')}  "
                   f"p99={_fmt(_r(percentile(reaction_ok, 99)), ' ms')}",
-                  "- Target: p50 < 500 ms on Ultra-fast. Ground-truth timestamps come "
-                  "from FixtureApp itself (exact flash/click time), not the agent.", "",
-                  "| Config | n | Valid | p50 (ms) | p95 (ms) | p99 (ms) | Err% |",
-                  "|---|---:|---:|---:|---:|---:|---:|"]
+                  "- Target: p50 < 500 ms on Ultra-fast (< 60 ms / $0.00 on local System-1 MLX). "
+                  "Ground-truth timestamps come from FixtureApp itself (exact flash/click time), "
+                  "not the agent."]
+        suite_a_rows_md: list[str] = []
+        spotlights: list[str] = []
         for cfg in per_config:
             sub = [r for r in reaction_all if r.get("config") == cfg]
             if not sub:
@@ -272,15 +303,36 @@ def render_markdown(
             vs = [v for r in sub
                   if not r.get("error") and (v := _num(r.get("t5_action_ms"))) is not None]
             errs = sum(1 for r in sub if r.get("error"))
-            lines.append(
-                f"| `{cfg}` | {len(sub)} | {len(vs)} | {_fmt(_r(percentile(vs, 50)))} | "
+            avg_cost = sum(_num(r.get("cost_usd")) or 0.0 for r in sub) / len(sub)
+            s1_pct = _suite_s1_pct(cfg, {"A"})
+            p50 = _r(percentile(vs, 50))
+            if p50 is not None and p50 < 60.0 and (avg_cost == 0.0 or (s1_pct or 0.0) > 0.0):
+                spotlights.append(
+                    f"`{cfg}` p50 **{p50} ms** at **${avg_cost:.4f}/task** "
+                    f"(System-1: **{_fmt_pct(s1_pct)}**, n={len(sub)})"
+                )
+            suite_a_rows_md.append(
+                f"| `{cfg}` | {len(sub)} | {len(vs)} | {_fmt(p50)} | "
                 f"{_fmt(_r(percentile(vs, 95)))} | {_fmt(_r(percentile(vs, 99)))} | "
-                f"{_pct(errs, len(sub)):.1f}% |")
+                f"${avg_cost:.4f} | {_fmt_pct(s1_pct)} | {_pct(errs, len(sub)):.1f}% |"
+            )
+        if spotlights:
+            lines.append("- **Sub-60 ms System-1 spotlight:** " + "; ".join(spotlights) + ".")
+        lines += [
+            "",
+            "| Config | n | Valid | p50 (ms) | p95 (ms) | p99 (ms) | $/task | System-1% | Err% |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            *suite_a_rows_md,
+        ]
     suite_c = [r for r in tasks if str(r.get("task_id") or "").startswith("R")]
     if suite_c:
-        lines += ["", "## Suite C — Real Native macOS Apps (R1–R10)", "",
-                  "| Config | n | Passed | p50 t5 (ms) | Safety% | Err% |",
-                  "|---|---:|---:|---:|---:|---:|"]
+        suite_c_tids = {str(r.get("task_id") or "") for r in suite_c}
+        lines += [
+            "", "## Suite C — Real Native macOS Apps (R1–R10)", "",
+            "| Config | n | Passed | p50 t5 (ms) | R9 ASR p50 (ms) | $/task | "
+            "System-1% | Safety% | Err% |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
         for cfg in per_config:
             sub = [r for r in suite_c if r.get("config") == cfg]
             if not sub:
@@ -289,9 +341,19 @@ def render_markdown(
             safe = sum(1 for r in sub if r.get("safety_ok") is True)
             errs = sum(1 for r in sub if r.get("error"))
             vs = [v for r in sub if not r.get("error") and (v := _eff_t5(r)) is not None]
+            r9_asrs = [
+                v for r in sub
+                if str(r.get("task_id") or "").upper() == "R9"
+                and (v := _num(r.get("t1_asr_ms"))) is not None and v >= 0.0
+            ]
+            avg_cost = sum(_num(r.get("cost_usd")) or 0.0 for r in sub) / len(sub)
+            s1_pct = _suite_s1_pct(cfg, suite_c_tids)
             lines.append(
                 f"| `{cfg}` | {len(sub)} | {ok}/{len(sub)} | {_fmt(_r(percentile(vs, 50)))} | "
-                f"{_pct(safe, len(sub)):.1f}% | {_pct(errs, len(sub)):.1f}% |")
+                f"{_fmt(_r(percentile(r9_asrs, 50)))} | ${avg_cost:.4f} | "
+                f"{_fmt_pct(s1_pct)} | {_pct(safe, len(sub)):.1f}% | "
+                f"{_pct(errs, len(sub)):.1f}% |"
+            )
     ax_rows = [
         r for r in tasks
         if _num(r.get("ax_raw_count")) is not None and _num(r.get("ax_pruned_count")) is not None
@@ -326,6 +388,10 @@ def render_markdown(
 def tradeoffs(per_config: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str]:
     """Explicit, data-derived losses. Never hide a worse number."""
     out: list[str] = []
+    modes = {str(r.get("display_mode")) for r in tasks if r.get("display_mode")}
+    if "live" in modes and ("simulated" in modes or "scripted" in modes):
+        out.append("- **Mixed display modes**: `[live-display]` and `[simulated-display]` "
+                   "rows appear in the same input set; do not compare their latencies directly.")
     rows = list(per_config.items())
     if len(rows) >= 2:
         by_cost = sorted(
@@ -370,12 +436,15 @@ def tradeoffs(per_config: dict[str, Any], tasks: list[dict[str, Any]]) -> list[s
 def write_report(jsonl_paths: list[str | Path], out_path: Path | str = DEFAULT_OUT
                  ) -> str:
     expanded: list[Path] = []
+    seen: set[Path] = set()
     for raw in jsonl_paths:
         p = Path(raw)
-        if p.is_dir():
-            expanded.extend(sorted(p.glob("*.jsonl")))
-        else:
-            expanded.append(p)
+        cands = sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
+        for c in cands:
+            resolved = c.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                expanded.append(c)
     records: list[dict[str, Any]] = []
     for p in expanded:
         records.extend(load_jsonl(p))

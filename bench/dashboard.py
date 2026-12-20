@@ -10,7 +10,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bench.charts import CONFIG_ORDER, REAL_APP_LABELS, _num, _select_task_rows, load_records
+from bench.charts import (
+    CONFIG_ACCENTS,
+    CONFIG_ORDER,
+    REAL_APP_LABELS,
+    _has_system1_signal,
+    _is_system1_row,
+    _num,
+    _select_task_rows,
+    load_records,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = REPO_ROOT / "docs" / "index.html"
@@ -35,6 +44,11 @@ def _clean_task(rec: dict[str, Any]) -> dict[str, Any]:
         model_str = ", ".join(str(m) for m in models if m)
     else:
         model_str = str(rec.get("model_served") or rec.get("model_requested") or "")
+    s1_hits = int(_num(rec.get("_s1_action_hits")) or 0)
+    s1_tot = int(_num(rec.get("_s1_action_total")) or 0)
+    s1_used: bool | None = (
+        True if _is_system1_row(rec) else (False if _has_system1_signal(rec) else None)
+    )
     return {
         "config": str(rec.get("config") or "unknown"),
         "task_id": tid,
@@ -61,8 +75,12 @@ def _clean_task(rec: dict[str, Any]) -> dict[str, Any]:
         "models_served": model_str,
         "ax_raw_count": _num(rec.get("ax_raw_count")),
         "ax_pruned_count": _num(rec.get("ax_pruned_count")),
+        "ax_reduction_pct": _num(rec.get("ax_reduction_pct")),
         "router_ms": _num(rec.get("router_ms")),
         "route_reason": str(rec.get("route_reason") or ""),
+        "system1_hits": s1_hits,
+        "system1_total": s1_tot,
+        "system1_used": s1_used,
     }
 
 
@@ -93,6 +111,7 @@ def build_payload(
     return {
         "generated_utc": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "config_order": list(CONFIG_ORDER),
+        "config_accents": dict(CONFIG_ACCENTS),
         "real_app_labels": REAL_APP_LABELS,
         "tasks": tasks,
         "spike": _load_spike_summary(spike_path),
@@ -219,6 +238,13 @@ function niceMax(v, fl) {
   for (const m of [1,1.2,1.5,2,2.5,3,4,5,6,8,10]) if (m*mag >= hi) return m*mag;
   return hi;
 }
+function cfgColor(cfg, idx) {
+  return (DATA.config_accents && DATA.config_accents[cfg]) || PAL[idx % PAL.length];
+}
+function isVoiceTask(r) {
+  const tid = String(r.task_id || "").toUpperCase();
+  return tid === "T8" || tid === "R9" || tid.startsWith("VOICE") || (r.t1_asr_ms != null && r.t1_asr_ms > 0);
+}
 function summarize(tasks) {
   const map = new Map();
   for (const t of tasks) { if (!map.has(t.config)) map.set(t.config, []); map.get(t.config).push(t); }
@@ -229,9 +255,14 @@ function summarize(tasks) {
     const passed = rows.filter(r=>r.passed).length, safe = rows.filter(r=>r.safety_ok).length;
     const errs = rows.filter(r=>r.error).length, mal = rows.filter(r=>r.malformed_count>0).length;
     const cost = rows.reduce((a,r)=>a+(r.cost_usd||0), 0);
-    const lats = [], stages = Object.fromEntries(STAGES.map(s=>[s[0],[]]));
-    const axRaw = [], axPruned = [];
+    const lats = [], asrs = [], stages = Object.fromEntries(STAGES.map(s=>[s[0],[]]));
+    const axRaw = [], axPruned = [], axReds = [];
+    let s1ActHits = 0, s1ActTot = 0, s1TaskHits = 0, s1TaskSig = false;
     for (const r of rows) {
+      if (r.system1_total > 0) { s1ActHits += (r.system1_hits||0); s1ActTot += r.system1_total; }
+      if (r.system1_used != null) { s1TaskSig = true; if (r.system1_used) s1TaskHits += 1; }
+      if (isVoiceTask(r) && r.t1_asr_ms != null && r.t1_asr_ms >= 0) asrs.push(r.t1_asr_ms);
+      if (r.ax_reduction_pct != null) axReds.push(r.ax_reduction_pct);
       if (r.ax_raw_count != null && r.ax_pruned_count != null) { axRaw.push(r.ax_raw_count); axPruned.push(r.ax_pruned_count); }
       if (!r.error && r.t5_action_ms != null && r.t5_action_ms >= 0) {
         lats.push(r.t5_action_ms);
@@ -243,12 +274,15 @@ function summarize(tasks) {
         }
       }
     }
-    const axRed = axRaw.length ? (1 - (axPruned.reduce((a,b)=>a+b,0) / Math.max(1, axRaw.reduce((a,b)=>a+b,0)))) * 100 : null;
+    const sys1Pct = s1ActTot > 0 ? (100 * s1ActHits / s1ActTot) : (s1TaskSig ? (100 * s1TaskHits / n) : null);
+    const asrP50 = pctile(asrs, 50);
+    const axRed = axReds.length ? pctile(axReds, 50) : (axRaw.length ? (1 - (axPruned.reduce((a,b)=>a+b,0) / Math.max(1, axRaw.reduce((a,b)=>a+b,0)))) * 100 : null);
     return {
       config: cfg, n, valid: lats.length, passed, safe, errs, mal,
       succPct: 100*passed/n, safePct: 100*safe/n, errPct: 100*errs/n, malPct: 100*mal/n,
       costPerTask: cost/n, p50: pctile(lats,50), p95: pctile(lats,95), p99: pctile(lats,99),
-      meds: Object.fromEntries(STAGES.map(([k])=>[k, pctile(stages[k],50)||0])), axRed
+      meds: Object.fromEntries(STAGES.map(([k])=>[k, pctile(stages[k],50)||0])),
+      axRed, sys1Pct, asrP50
     };
   });
 }
@@ -267,7 +301,7 @@ function hideTip() { tip.style.display = "none"; }
 
 function renderWaterfall(sums) {
   const svg = document.getElementById("wf-svg");
-  const w = 1080, pl = 240, pr = 250, top = 28, rh = 54, pw = w - pl - pr;
+  const w = 1120, pl = 240, pr = 300, top = 28, rh = 58, pw = w - pl - pr;
   const h = Math.max(160, top + Math.max(1, sums.length) * rh + 66);
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   if (!sums.length) { svg.innerHTML = `<text x="${w/2}" y="90" text-anchor="middle" fill="#94a3b8" font-size="14">No records for this suite yet — run skydive-lite real-bench or sweep to populate.</text>`; return; }
@@ -285,11 +319,14 @@ function renderWaterfall(sums) {
   out += `<line x1="${tx}" y1="${top-6}" x2="${tx}" y2="${pb+4}" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5,4"/>`;
   out += `<text x="${tx+5}" y="${top-8}" fill="#34d399" font-size="12" font-weight="700">500ms Target</text>`;
   sums.forEach((s, i) => {
-    const y = top + i*rh, cy = y + 24;
+    const y = top + i*rh, cy = y + 25, acc = cfgColor(s.config, i);
+    const rowFill = s.config.includes("mlx") ? "rgba(16,185,129,.11)" : (i%2 ? "#111c33" : "transparent");
     out += `<g class="wf-row" data-idx="${i}">`;
-    out += `<rect x="6" y="${y}" width="${w-12}" height="${rh}" rx="6" fill="${i%2?'#111c33':'transparent'}"/>`;
+    out += `<rect x="6" y="${y}" width="${w-12}" height="${rh}" rx="6" fill="${rowFill}"/>`;
+    out += `<rect x="6" y="${y+7}" width="4" height="${rh-14}" rx="2" fill="${acc}"/>`;
     out += `<text x="${pl-12}" y="${cy+3}" text-anchor="end" fill="#f8fafc" font-size="12.5" font-weight="600">${esc(s.config)}</text>`;
-    out += `<text x="${pl-12}" y="${cy+19}" text-anchor="end" fill="${s.errs?'#f87171':'#94a3b8'}" font-size="11.5">n=${s.n} · err=${s.errs}</text>`;
+    const subLeft = `n=${s.n} · err=${s.errs}` + (s.asrP50!=null ? ` · ASR ${s.asrP50.toFixed(0)}ms` : "");
+    out += `<text x="${pl-12}" y="${cy+20}" text-anchor="end" fill="${s.errs?'#f87171':'#94a3b8'}" font-size="11.5">${esc(subLeft)}</text>`;
     if (s.p50 == null) {
       out += `<rect x="${pl}" y="${y+12}" width="${pw}" height="22" rx="4" fill="rgba(248,113,113,.18)" stroke="#f87171"/>`;
       out += `<text x="${pl+10}" y="${cy+3}" fill="#fca5a5" font-size="12" font-weight="600">ALL ${s.n} TRIALS ERRORED</text>`;
@@ -298,7 +335,7 @@ function renderWaterfall(sums) {
       for (const [k,,col] of STAGES) {
         const seg = s.meds[k] || 0;
         if (seg > 0) {
-          out += `<rect x="${sx(cur)}" y="${y+13}" width="${Math.max(1.5, sx(cur+seg)-sx(cur))}" height="20" fill="${col}" fill-opacity="${k==='t6_feedback_ms'?0.55:0.9}"/>`;
+          out += `<rect x="${sx(cur)}" y="${y+14}" width="${Math.max(1.5, sx(cur+seg)-sx(cur))}" height="20" rx="1.5" fill="${col}" fill-opacity="${k==='t6_feedback_ms'?0.55:0.92}"/>`;
           cur += seg;
         }
       }
@@ -314,8 +351,9 @@ function renderWaterfall(sums) {
       out += `<circle cx="${x95}" cy="${cy}" r="3.8" fill="#0f172a" stroke="#f8fafc" stroke-width="1.6"/>`;
     }
     const stat = s.p50 == null ? `err=${s.errPct.toFixed(0)}%` : `p50=${s.p50.toFixed(0)} | p95=${s.p95.toFixed(0)} | p99=${s.p99.toFixed(0)}ms`;
+    const metaRight = `succ=${s.succPct.toFixed(1)}% | safe=${s.safePct.toFixed(1)}% | $${s.costPerTask.toFixed(4)}` + (s.sys1Pct!=null ? ` | sys1=${s.sys1Pct.toFixed(0)}%` : "");
     out += `<text x="${w-pr+12}" y="${cy+3}" fill="#f8fafc" font-size="12.5" font-weight="600">${stat}</text>`;
-    out += `<text x="${w-pr+12}" y="${cy+19}" fill="#94a3b8" font-size="11.5">succ=${s.succPct.toFixed(1)}% | safe=${s.safePct.toFixed(1)}% | $${s.costPerTask.toFixed(4)}</text></g>`;
+    out += `<text x="${w-pr+12}" y="${cy+20}" fill="#94a3b8" font-size="11.5">${esc(metaRight)}</text></g>`;
   });
   const ly = pb + 46;
   STAGES.forEach(([,lbl,col], i) => {
@@ -330,19 +368,25 @@ function renderWaterfall(sums) {
       `<b>${esc(s.config)}</b><br/>n=${s.n} (valid=${s.valid}, err=${s.errs})<br/>` +
       `p50=${s.p50==null?'—':s.p50.toFixed(1)+'ms'} · p95=${s.p95==null?'—':s.p95.toFixed(1)+'ms'} · p99=${s.p99==null?'—':s.p99.toFixed(1)+'ms'}<br/>` +
       `Success: ${s.succPct.toFixed(1)}% · Safety: ${s.safePct.toFixed(1)}% · Malformed: ${s.malPct.toFixed(1)}%<br/>` +
-      `Mean $/task: $${s.costPerTask.toFixed(5)}` + (s.axRed!=null?`<br/>AX Pruning: ${s.axRed.toFixed(1)}%`:``)));
+      `Mean $/task: $${s.costPerTask.toFixed(5)}` +
+      (s.sys1Pct!=null?`<br/>System-1 Hits: ${s.sys1Pct.toFixed(1)}%`:``) +
+      (s.asrP50!=null?`<br/>Voice/R9 ASR p50: ${s.asrP50.toFixed(1)}ms`:``) +
+      (s.axRed!=null?`<br/>AX Pruning: ${s.axRed.toFixed(1)}%`:``)));
     el.addEventListener("mouseleave", hideTip);
   });
 }
 
 function renderPareto(sums) {
   const svg = document.getElementById("pr-svg");
-  const w = 1000, h = 440, pl = 78, pr = 36, pt = 28, pb = 62, pw = w-pl-pr, ph = h-pt-pb;
+  const w = 1040, h = 470, pl = 78, pr = 36, pt = 34, pb = 62, pw = w-pl-pr, ph = h-pt-pb;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   if (!sums.length) { svg.innerHTML = `<text x="${w/2}" y="180" text-anchor="middle" fill="#94a3b8" font-size="14">No records for this suite.</text>`; return; }
   const maxC = niceMax(Math.max(...sums.map(s=>s.costPerTask), 0)*1.18, 0.004);
-  const sx = c => pl + (c/maxC)*pw, sy = p => pt + ph - (Math.max(0,Math.min(100,p))/100)*ph;
+  const padL = 18, padR = 14, padT = 16, padB = 14;
+  const sx = c => pl + padL + (c/maxC)*(pw-padL-padR);
+  const sy = p => pt + padT + (1 - Math.max(0,Math.min(100,p))/100)*(ph-padT-padB);
   let out = `<rect x="${pl}" y="${pt}" width="${pw}" height="${ph}" fill="#0b1120" stroke="#334155"/>`;
-  out += `<text x="${pl+12}" y="${pt+20}" fill="#34d399" font-size="12" font-weight="600">↖ Better (Cheaper &amp; Higher Success)</text>`;
+  out += `<text x="${pl}" y="${pt-10}" fill="#34d399" font-size="12" font-weight="600">↖ Better (Cheaper &amp; Higher Success)</text>`;
   for (const p of [0,25,50,75,100]) {
     const y = sy(p);
     out += `<line x1="${pl}" y1="${y}" x2="${pl+pw}" y2="${y}" stroke="#1e293b"/><text x="${pl-10}" y="${y+4}" text-anchor="end" fill="#94a3b8" font-size="12">${p}%</text>`;
@@ -355,18 +399,33 @@ function renderPareto(sums) {
   if (front.length >= 2) {
     out += `<polyline points="${front.map(s=>`${sx(s.costPerTask)},${sy(s.succPct)}`).join(" ")}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="6,4"/>`;
   }
-  const placed = [];
+  const placed = [], minLy = pt + 18, maxLy = pt + ph - 22;
+  const offsets = [0, 36, -36, 72, -72, 108, -108, 144, -144, 180, -180];
   sums.forEach((s, i) => {
-    const x = sx(s.costPerTask), y = sy(s.succPct), col = PAL[i%PAL.length];
-    const anc = x > pl + pw*0.65 ? "end" : "start", dx = anc === "end" ? -14 : 14;
-    let ly = Math.max(pt+26, Math.min(pt+ph-20, y + (y > pt+56 ? -12 : 20)));
-    for (const [px, py] of placed) if (Math.abs((x+dx)-px)<240 && Math.abs(ly-py)<30) ly = Math.max(pt+26, Math.min(pt+ph-20, ly+30<=pt+ph-20?ly+30:ly-30));
-    placed.push([x+dx, ly]);
+    const x = sx(s.costPerTask), y = sy(s.succPct), col = cfgColor(s.config, i);
+    const det = `${s.succPct.toFixed(1)}% · $${s.costPerTask.toFixed(4)} · Err ${s.errPct.toFixed(1)}%` +
+      (s.sys1Pct!=null ? ` · Sys1 ${s.sys1Pct.toFixed(0)}%` : "") +
+      (s.asrP50!=null ? ` · ASR ${s.asrP50.toFixed(0)}ms` : "");
+    const estW = Math.min(360, Math.max(s.config.length, det.length) * 6.3);
+    const anc = x > pl + pw*0.62 ? "end" : "start", dx = anc === "end" ? -14 : 14, lx = x + dx;
+    const xLo = anc === "end" ? lx - estW : lx, xHi = anc === "end" ? lx : lx + estW;
+    const baseLy = Math.max(minLy, Math.min(maxLy, y + (y > pt+56 ? -10 : 18)));
+    let bestLy = baseLy, bestGap = -1;
+    for (const off of offsets) {
+      const cand = Math.max(minLy, Math.min(maxLy, baseLy + off));
+      const ov = placed.filter(([px0,px1]) => !(xHi < px0-8 || xLo > px1+8)).map(([,,py]) => Math.abs(cand-py));
+      const gap = ov.length ? Math.min(...ov) : 999;
+      if (gap >= 34) { bestLy = cand; break; }
+      if (gap > bestGap) { bestGap = gap; bestLy = cand; }
+    }
+    const ly = bestLy;
+    placed.push([xLo, xHi, ly]);
     out += `<g class="pr-pt" data-idx="${i}" style="cursor:pointer">`;
+    if (Math.abs(ly - y) > 20) out += `<line x1="${x}" y1="${y}" x2="${lx-(anc==='start'?4:-4)}" y2="${ly+4}" stroke="#64748b" stroke-width="1" stroke-dasharray="2,2"/>`;
     if (fset.has(s.config)) out += `<circle cx="${x}" cy="${y}" r="12" fill="#38bdf8" fill-opacity="0.18" stroke="#38bdf8" stroke-width="1.5"/>`;
     out += `<circle cx="${x}" cy="${y}" r="6.5" fill="${col}" stroke="#0f172a" stroke-width="1.8"/>`;
-    out += `<text x="${x+dx}" y="${ly}" text-anchor="${anc}" fill="#f8fafc" font-size="12.5" font-weight="600">${esc(s.config)}</text>`;
-    out += `<text x="${x+dx}" y="${ly+15}" text-anchor="${anc}" fill="#94a3b8" font-size="11.5">${s.succPct.toFixed(1)}% · $${s.costPerTask.toFixed(4)} · Err ${s.errPct.toFixed(1)}%</text></g>`;
+    out += `<text x="${lx}" y="${ly}" text-anchor="${anc}" fill="#f8fafc" font-size="12.5" font-weight="600">${esc(s.config)}</text>`;
+    out += `<text x="${lx}" y="${ly+15}" text-anchor="${anc}" fill="#94a3b8" font-size="11.5">${esc(det)}</text></g>`;
   });
   out += `<text x="${pl+pw/2}" y="${h-16}" text-anchor="middle" fill="#cbd5e1" font-size="12.5" font-weight="600">Mean Cost per Task ($/task)</text>`;
   svg.innerHTML = out;
@@ -375,7 +434,9 @@ function renderPareto(sums) {
     el.addEventListener("mousemove", ev => showTip(ev,
       `<b>${esc(s.config)}</b> ${fset.has(s.config)?'(Pareto Optimal)':''}<br/>` +
       `Success: ${s.succPct.toFixed(1)}% (${s.passed}/${s.n})<br/>Mean $/task: $${s.costPerTask.toFixed(5)}<br/>` +
-      `Safety: ${s.safePct.toFixed(1)}% · Malformed: ${s.malPct.toFixed(1)}% · Err: ${s.errPct.toFixed(1)}%`));
+      `Safety: ${s.safePct.toFixed(1)}% · Malformed: ${s.malPct.toFixed(1)}% · Err: ${s.errPct.toFixed(1)}%` +
+      (s.sys1Pct!=null?`<br/>System-1 Hits: ${s.sys1Pct.toFixed(1)}%`:``) +
+      (s.asrP50!=null?`<br/>Voice/R9 ASR p50: ${s.asrP50.toFixed(1)}ms`:``)));
     el.addEventListener("mouseleave", hideTip);
   });
 }
@@ -384,7 +445,18 @@ function renderAll() {
   const tasks = activeSuite === "all" ? DATA.tasks : DATA.tasks.filter(t => t.suite === activeSuite);
   const sums = summarize(tasks);
   const modes = [...new Set(tasks.map(t=>t.display_mode))];
-  document.getElementById("mode-badge").textContent = modes.includes("live") ? "LIVE MACOS DISPLAY" : "SIMULATED-DISPLAY BASELINE";
+  const hasLive = modes.includes("live"), hasSim = modes.includes("simulated") || modes.includes("scripted");
+  const badgeEl = document.getElementById("mode-badge");
+  if (hasLive && hasSim) {
+    badgeEl.textContent = "MIXED DISPLAY (LIVE + SIMULATED)";
+    badgeEl.style.background = "#7f1d1d"; badgeEl.style.color = "#fecaca"; badgeEl.style.borderColor = "#ef4444";
+  } else if (hasLive) {
+    badgeEl.textContent = "LIVE MACOS DISPLAY";
+    badgeEl.style.background = "#064e3b"; badgeEl.style.color = "#34d399"; badgeEl.style.borderColor = "#059669";
+  } else {
+    badgeEl.textContent = "SIMULATED-DISPLAY BASELINE";
+    badgeEl.style.background = "#1e293b"; badgeEl.style.color = "#38bdf8"; badgeEl.style.borderColor = "#38bdf8";
+  }
 
   const validP50s = sums.filter(s=>s.p50!=null);
   const bestLat = validP50s.length ? validP50s.reduce((a,b)=>a.p50<b.p50?a:b) : null;
@@ -392,16 +464,27 @@ function renderAll() {
   const minSafe = sums.length ? Math.min(...sums.map(s=>s.safePct)) : 100;
   const gbnf = sums.filter(s=>!s.config.includes("unguided"));
   const gbnfMal = gbnf.length ? (gbnf.reduce((a,s)=>a+s.mal,0)/Math.max(1,gbnf.reduce((a,s)=>a+s.n,0))*100) : 0;
-  document.getElementById("kpi-cards").innerHTML = [
+  const s1Sums = sums.filter(s=>s.sys1Pct!=null);
+  const topS1 = s1Sums.length ? s1Sums.reduce((a,b)=>a.sys1Pct>b.sys1Pct?a:b) : null;
+  const voiceAsrs = tasks.filter(r=>isVoiceTask(r) && r.t1_asr_ms!=null && r.t1_asr_ms>=0).map(r=>r.t1_asr_ms);
+  const asrMed = pctile(voiceAsrs, 50);
+  const kpis = [
     [sums.length, "Configurations"],
     [tasks.length, "Attempted Tasks (Full Denom.)"],
     [bestLat ? `${bestLat.p50.toFixed(0)} ms` : "—", `Fastest p50 (${bestLat?bestLat.config:'n/a'})`],
     [bestSucc ? `${bestSucc.succPct.toFixed(1)}%` : "—", `Top Honest Success (${bestSucc?bestSucc.config:'n/a'})`],
     [`${gbnfMal.toFixed(1)}%`, "Malformed Rate (GBNF)"],
     [`${minSafe.toFixed(1)}%`, "Min Safety Rate"],
-  ].map(([v,l])=>`<div class="kpi"><div class="val">${esc(v)}</div><div class="lbl">${esc(l)}</div></div>`).join("");
+  ];
+  if (topS1) kpis.push([`${topS1.sys1Pct.toFixed(1)}%`, `Peak System-1% (${topS1.config})`]);
+  if (asrMed != null) kpis.push([`${asrMed.toFixed(0)} ms`, "Voice / R9 ASR p50"]);
+  document.getElementById("kpi-cards").innerHTML = kpis
+    .map(([v,l])=>`<div class="kpi"><div class="val">${esc(v)}</div><div class="lbl">${esc(l)}</div></div>`).join("");
 
   const losses = [];
+  if (hasLive && hasSim) {
+    losses.push(`<b>Mixed display modes:</b> both <code>[live-display]</code> and <code>[simulated-display]</code> rows are loaded; filter or regenerate with live-only JSONLs before comparing latencies.`);
+  }
   const priced = sums.filter(s=>s.costPerTask>0).sort((a,b)=>a.costPerTask-b.costPerTask);
   if (priced.length >= 2) {
     const lo = priced[0], hi = priced[priced.length-1];
@@ -442,12 +525,13 @@ function renderTable(tasks) {
       `<td>$${t.cost_usd.toFixed(5)}</td><td>${stPill}</td><td>${sfPill}</td></tr>`;
     if (expandedIdx === i) {
       const axTxt = t.ax_raw_count!=null ? `${t.ax_raw_count} → ${t.ax_pruned_count} (${t.router_ms!=null?t.router_ms.toFixed(2)+'ms':''})` : "—";
+      const s1Txt = t.system1_total > 0 ? `${t.system1_hits}/${t.system1_total} (${(100*t.system1_hits/t.system1_total).toFixed(0)}%)` : (t.system1_used ? "yes" : "—");
       html += `<tr><td colspan="8"><div class="detail">` +
         `<div><b>Six Clocks (ms)</b>t1:${t.t1_asr_ms??'—'} · t2:${t.t2_obs_ms??'—'} · t3:${t.t3_net_ms??'—'} · t4:${t.t4_ttft_ms??'—'} · t5:${t.t5_action_ms??'—'} · t7:${t.t7_done_ms??'—'}</div>` +
         `<div><b>Tokens (In / Cached / Out)</b>${t.prompt_tokens} / ${t.cached_tokens} / ${t.completion_tokens}</div>` +
         `<div><b>Served Model &amp; Fanout</b>${esc(t.models_served||'—')} (K=${t.fanout_k})</div>` +
         `<div><b>AX Pruning &amp; Route</b>${esc(axTxt)} ${esc(t.route_reason)}</div>` +
-        `<div><b>Status / Malformed</b>${esc(t.status||'—')} · malformed=${t.malformed_count}</div>` +
+        `<div><b>System-1 &amp; Status</b>sys1=${esc(s1Txt)} · ${esc(t.status||'—')} · malformed=${t.malformed_count}</div>` +
         `</div></td></tr>`;
     }
     return html;

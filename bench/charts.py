@@ -15,11 +15,12 @@ from typing import Any
 CONFIG_ORDER = (
     "live-system1-mlx", "live-system1-lexical",
     "live-ultrafast", "live-standard", "live-vlm2stage", "live-adaptive",
+    "real-apps-adaptive-mlx", "real-apps-system1-mlx", "real-apps-system1-lexical",
+    "real-apps-adaptive", "real-apps-ultrafast", "real-apps-ultrafast-fan3",
+    "real-apps-standard", "real-apps-vlm2stage", "real-apps-kimi",
     "deepseek-standard-fan1", "deepseek-ultrafast-fan1", "deepseek-ultrafast-fan3",
     "deepseek-ultrafast-vlm2stage", "deepseek-ultrafast-unguided",
     "nexus-auto-fireworks", "kimi-ultrafast-fan1",
-    "real-apps-standard", "real-apps-ultrafast", "real-apps-ultrafast-fan3",
-    "real-apps-vlm2stage", "real-apps-adaptive", "real-apps-kimi",
 )
 CONFIG_ACCENTS: dict[str, str] = {
     "live-system1-mlx": "#10b981",
@@ -28,6 +29,13 @@ CONFIG_ACCENTS: dict[str, str] = {
     "live-standard": "#64748b",
     "live-vlm2stage": "#d97706",
     "live-adaptive": "#7c3aed",
+    "real-apps-adaptive-mlx": "#059669",
+    "real-apps-system1-mlx": "#10b981",
+    "real-apps-system1-lexical": "#06b6d4",
+    "real-apps-adaptive": "#7c3aed",
+    "real-apps-ultrafast": "#2563eb",
+    "real-apps-standard": "#64748b",
+    "real-apps-vlm2stage": "#d97706",
 }
 REAL_APP_LABELS = {
     "R1": "R1 Calculator", "R2": "R2 TextEdit", "R3": "R3 Notes", "R4": "R4 Safari CRM",
@@ -40,10 +48,44 @@ STAGES = (
     ("t5_action_ms", "Action (t5)", "#ef4444"), ("t6_feedback_ms", "Feedback (t6)", "#94a3b8"),
 )
 PALETTE = ("#2563eb", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#475569")
+_VOICE_TASK_IDS = frozenset({"T8", "R9"})
+_SYSTEM1_MODEL_MARKERS = ("lexical-ax", "mlx-community/", "qwen2.5:0.5b", "qwen2.5-0.5b", "system1")
 
 
 def _config_color(config: str, index: int) -> str:
     return CONFIG_ACCENTS.get(config, PALETTE[index % len(PALETTE)])
+
+
+def _is_system1_row(rec: dict[str, Any]) -> bool:
+    if rec.get("system1_used") is True or rec.get("system1_backend"):
+        return True
+    gm = str(rec.get("grammar_mode") or "").strip().lower()
+    if gm == "system1" or gm.startswith("system1:"):
+        return True
+    ms = str(rec.get("model_served") or "").strip().lower()
+    if ms and any(tok in ms for tok in _SYSTEM1_MODEL_MARKERS):
+        return True
+    models = rec.get("models_served")
+    if isinstance(models, list):
+        for m in models:
+            ml = str(m or "").strip().lower()
+            if ml and any(tok in ml for tok in _SYSTEM1_MODEL_MARKERS):
+                return True
+    return False
+
+
+def _has_system1_signal(rec: dict[str, Any]) -> bool:
+    return ("system1_used" in rec) or ("system1_backend" in rec) or _is_system1_row(rec)
+
+
+def _is_voice_row(rec: dict[str, Any]) -> bool:
+    tid = str(rec.get("task_id") or "").strip()
+    if tid.upper() in _VOICE_TASK_IDS or tid.lower().startswith("voice"):
+        return True
+    if rec.get("asr_backend") or rec.get("transcript"):
+        return True
+    t1 = _num(rec.get("t1_asr_ms"))
+    return t1 is not None and t1 > 0.0
 
 
 @dataclass(frozen=True)
@@ -67,6 +109,9 @@ class ConfigSummary:
     p95_ms: float | None
     p99_ms: float | None
     stage_medians_ms: dict[str, float]
+    system1_hit_pct: float | None = None
+    asr_p50_ms: float | None = None
+    display_modes: tuple[str, ...] = ()
 
 
 def percentile(values: Sequence[float], q: float) -> float | None:
@@ -90,11 +135,17 @@ def _num(val: Any) -> float | None:
 
 
 def load_records(paths: Path | str | Sequence[Path | str]) -> list[dict[str, Any]]:
-    """Load six-clock JSONL records from file(s) or directories."""
+    """Load six-clock JSONL records from file(s) or directories (deduplicating paths)."""
     raw = [paths] if isinstance(paths, (str, Path)) else list(paths)
     files: list[Path] = []
+    seen: set[Path] = set()
     for p in map(Path, raw):
-        files.extend(sorted(p.glob("*.jsonl")) if p.is_dir() else ([p] if p.is_file() else []))
+        cands = sorted(p.glob("*.jsonl")) if p.is_dir() else ([p] if p.is_file() else [])
+        for c in cands:
+            resolved = c.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(c)
     records: list[dict[str, Any]] = []
     for path in files:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -109,11 +160,13 @@ def load_records(paths: Path | str | Sequence[Path | str]) -> list[dict[str, Any
 
 
 def _select_task_rows(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Use level=='task' rows when present (backfilling missing obs/net from action rows)."""
+    """Use level=='task' rows when present (backfilling obs/net & System-1 action stats)."""
     tasks = [r for r in records if r.get("level") == "task"]
     if not tasks:
         return list(records)
     act_clocks: dict[tuple[Any, ...], dict[str, float]] = {}
+    act_s1: dict[tuple[Any, ...], list[int]] = {}  # [hits, total, has_signal(0/1)]
+    act_ax_red: dict[tuple[Any, ...], list[float]] = {}
     for r in records:
         if r.get("level") == "task":
             continue
@@ -122,17 +175,39 @@ def _select_task_rows(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
         for fld in ("t2_obs_ms", "t3_net_ms"):
             if fld not in slot and (v := _num(r.get(fld))) is not None and v >= 0:
                 slot[fld] = v
+        s1_slot = act_s1.setdefault(key, [0, 0, 0])
+        s1_slot[1] += 1
+        if _is_system1_row(r):
+            s1_slot[0] += 1
+            s1_slot[2] = 1
+        elif _has_system1_signal(r):
+            s1_slot[2] = 1
+        if (ar := _num(r.get("ax_reduction_pct"))) is not None:
+            act_ax_red.setdefault(key, []).append(ar)
     enriched: list[dict[str, Any]] = []
     for t in tasks:
         key = (t.get("run_id"), t.get("config"), t.get("task_id"), t.get("trial"))
         fill = act_clocks.get(key)
-        if not fill or (t.get("t2_obs_ms") is not None and t.get("t3_net_ms") is not None):
+        s1_info = act_s1.get(key)
+        ax_reds = act_ax_red.get(key)
+        needs_merge = (
+            bool(fill and (t.get("t2_obs_ms") is None or t.get("t3_net_ms") is None))
+            or bool(s1_info and s1_info[2])
+            or bool(ax_reds and t.get("ax_reduction_pct") is None)
+        )
+        if not needs_merge:
             enriched.append(t)
         else:
             merged = dict(t)
-            for fld, val in fill.items():
-                if merged.get(fld) is None:
-                    merged[fld] = val
+            if fill:
+                for fld, val in fill.items():
+                    if merged.get(fld) is None:
+                        merged[fld] = val
+            if s1_info and s1_info[2]:
+                merged["_s1_action_hits"] = s1_info[0]
+                merged["_s1_action_total"] = s1_info[1]
+            if ax_reds and merged.get("ax_reduction_pct") is None:
+                merged["ax_reduction_pct"] = percentile(ax_reds, 50)
             enriched.append(merged)
     return enriched
 
@@ -156,8 +231,23 @@ def summarize_configs(records: Sequence[dict[str, Any]]) -> list[ConfigSummary]:
         mal_n = sum(c > 0 for c in mals)
         cost = sum(max(0.0, _num(r.get("cost_usd")) or 0.0) for r in rows)
         lats: list[float] = []
+        asrs: list[float] = []
         samples: dict[str, list[float]] = {k: [] for k, _, _ in STAGES}
+        s1_act_hits, s1_act_tot = 0, 0
+        s1_task_hits, s1_task_sig = 0, False
+        modes = tuple(sorted({str(r.get("display_mode")) for r in rows if r.get("display_mode")}))
         for r in rows:
+            if r.get("_s1_action_total"):
+                s1_act_hits += int(r.get("_s1_action_hits") or 0)
+                s1_act_tot += int(r.get("_s1_action_total") or 0)
+            if _has_system1_signal(r):
+                s1_task_sig = True
+            if _is_system1_row(r):
+                s1_task_hits += 1
+            if _is_voice_row(r):
+                t1 = _num(r.get("t1_asr_ms"))
+                if t1 is not None and t1 >= 0.0:
+                    asrs.append(t1)
             t5 = None if r.get("error") else _num(r.get("t5_action_ms"))
             if t5 is not None and t5 >= 0:
                 t4 = _num(r.get("t4_ttft_ms"))
@@ -169,11 +259,18 @@ def summarize_configs(records: Sequence[dict[str, Any]]) -> list[ConfigSummary]:
                     samples[key].append(0.0 if (v is None or v <= prev) else (v - prev))
                     prev = max(prev, v) if v is not None else prev
         meds = {k: float(percentile(vs, 50) or 0.0) for k, vs in samples.items()}
+        if s1_act_tot > 0:
+            s1_pct: float | None = 100.0 * s1_act_hits / s1_act_tot
+        elif s1_task_sig:
+            s1_pct = 100.0 * s1_task_hits / total
+        else:
+            s1_pct = None
         out.append(ConfigSummary(
             cfg, total, len(lats), passed, safe, len(errs), rl, to, mal_n, sum(mals),
             100.0 * passed / total, 100.0 * safe / total, 100.0 * mal_n / total,
             100.0 * len(errs) / total, cost / total, percentile(lats, 50),
             percentile(lats, 95), percentile(lats, 99), meds,
+            system1_hit_pct=s1_pct, asr_p50_ms=percentile(asrs, 50), display_modes=modes,
         ))
     return out
 
@@ -229,7 +326,22 @@ def _fmt_outlier(ms: float) -> str:
     return f"→ {ms / 1000.0:.1f}s" if ms >= 1000.0 else f"→ {ms:.0f}ms"
 
 
-def _stage_breakdown_label(stage_medians_ms: dict[str, float]) -> str:
+def _mode_banner(summaries: Sequence[ConfigSummary]) -> str:
+    modes = {m for s in summaries for m in s.display_modes}
+    has_live = "live" in modes
+    has_sim = "simulated" in modes or "scripted" in modes
+    if has_live and has_sim:
+        return "MIXED [live-display] + [simulated-display] | "
+    if has_live:
+        return "[live-display] | "
+    if has_sim:
+        return "[simulated-display] | "
+    return ""
+
+
+def _stage_breakdown_label(
+    stage_medians_ms: dict[str, float], *, asr_p50_ms: float | None = None
+) -> str:
     parts: list[str] = []
     asr = stage_medians_ms.get("t1_asr_ms", 0.0)
     obs = stage_medians_ms.get("t2_obs_ms", 0.0)
@@ -243,20 +355,25 @@ def _stage_breakdown_label(stage_medians_ms: dict[str, float]) -> str:
         parts.append(f"net={net:.0f}ms")
     parts.append(f"ttft={ttft:.0f}ms")
     parts.append(f"act={act:.0f}ms")
+    if asr <= 0 and asr_p50_ms is not None and asr_p50_ms > 0:
+        parts.append(f"ASR p50={asr_p50_ms:.0f}ms")
     return " · ".join(parts)
 
 
 def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
     """Render six-clock Latency Waterfall SVG with 500ms target and stage breakdowns."""
-    w, pl, pr, top, rh = 1080, 248, 286, 82, 66
+    w, pl, pr, top, rh = 1120, 248, 326, 82, 66
     pw, h = w - pl - pr, max(240, top + max(1, len(summaries)) * rh + 82)
-    has_sys1 = any("system1" in s.config for s in summaries)
+    has_sys1 = any("system1" in s.config or "mlx" in s.config for s in summaries)
     title = (
         "Skydive-Lite — Six-Clock Latency Waterfall (System-1 vs Ultra-Fast)"
         if has_sys1
         else "Skydive-Lite — Six-Clock Latency Waterfall (Standard vs Ultra-Fast)"
     )
-    sub = "Median stages (t1–t6) + t5_action p50/p95/p99 | Honest counts incl. 429s/timeouts"
+    sub = (
+        f"{_mode_banner(summaries)}"
+        "Median stages (t1–t6) + t5_action p50/p95/p99 | Honest counts incl. 429s/timeouts"
+    )
     if not summaries:
         return _svg(w, h, title, sub, [_el("text", "No records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501
     p95_hi = max(
@@ -280,9 +397,9 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
     for i, s in enumerate(summaries):
         y, cy = top + i * rh, top + i * rh + 25
         accent = _config_color(s.config, i)
-        if s.config == "live-system1-mlx":
+        if "mlx" in s.config:
             row_fill: str | None = "#ecfdf5"
-        elif s.config == "live-system1-lexical":
+        elif "lexical" in s.config:
             row_fill = "#ecfeff"
         elif i % 2:
             row_fill = "#f8fafc"
@@ -321,13 +438,16 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
                 ])
             else:
                 body.append(_el("line", x1=x99, y1=cy - 5, x2=x99, y2=cy + 5, stroke="#0f172a", stroke_width=2))  # noqa: E501
+            breakdown = _stage_breakdown_label(s.stage_medians_ms, asr_p50_ms=s.asr_p50_ms)
             body.extend([
                 _el("polygon", points=dia, fill="#0f172a"),
                 _el("circle", cx=x95, cy=cy, r=3.8, fill="#fff", stroke="#0f172a", stroke_width=1.6),  # noqa: E501
-                _el("text", _stage_breakdown_label(s.stage_medians_ms), x=pl + 2, y=y + 53, class_="sm"),  # noqa: E501
+                _el("text", breakdown, x=pl + 2, y=y + 53, class_="sm"),
             ])
             stats = f"p50={s.p50_ms:.0f} | p95={s.p95_ms:.0f} | p99={s.p99_ms:.0f}ms"
         meta = f"succ={s.success_pct:.1f}% | safe={s.safety_pct:.1f}% | mal={s.malformed_pct:.1f}%"
+        if s.system1_hit_pct is not None:
+            meta += f" | sys1={s.system1_hit_pct:.0f}%"
         body.extend([_el("text", stats, x=w - pr + 14, y=cy + 3, class_="lbl"), _el("text", meta, x=w - pr + 14, y=cy + 20, class_="sm")])  # noqa: E501
     ly = pb + 46
     for i, (_, label, color) in enumerate(STAGES):
@@ -339,18 +459,22 @@ def render_latency_waterfall_svg(summaries: Sequence[ConfigSummary]) -> str:
 
 def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     """Render Cost ($/task) vs Honest Success% Pareto Frontier SVG."""
-    w, h, pl, pr, pt, pb = 980, 540, 82, 44, 82, 88
+    w, h, pl, pr, pt, pb = 1040, 560, 82, 44, 88, 88
     pw, ph = w - pl - pr, h - pt - pb
     title = "Skydive-Lite — Cost vs. Success Pareto Frontier"
-    sub = "Mean $/task (X) vs Honest Success% (Y) | All trials incl. 429s/timeouts in denominator"
+    sub = (
+        f"{_mode_banner(summaries)}"
+        "Mean $/task (X) vs Honest Success% (Y) | All trials incl. 429s/timeouts in denominator"
+    )
     if not summaries:
         return _svg(w, h, title, sub, [_el("text", "No records found", x=w / 2, y=h / 2, text_anchor="middle", class_="lbl")])  # noqa: E501
     max_c = _nice_max(max(s.cost_per_task_usd for s in summaries) * 1.18, 0.005)
-    sx = lambda c: round(pl + (c / max_c) * pw, 1)  # noqa: E731
-    sy = lambda p: round(pt + ph - (max(0.0, min(100.0, p)) / 100.0) * ph, 1)  # noqa: E731
+    pad_l, pad_r, pad_t, pad_b = 18.0, 14.0, 16.0, 14.0
+    sx = lambda c: round(pl + pad_l + (c / max_c) * (pw - pad_l - pad_r), 1)  # noqa: E731
+    sy = lambda p: round(pt + pad_t + (1.0 - max(0.0, min(100.0, p)) / 100.0) * (ph - pad_t - pad_b), 1)  # noqa: E731, E501
     body = [
         _el("rect", x=pl, y=pt, width=pw, height=ph, fill="#f8fafc", stroke="#cbd5e1"),
-        _el("text", "↖ Better (Cheaper & Higher)", x=pl + 12, y=pt + 20, class_="sm", fill="#059669", font_weight=600),  # noqa: E501
+        _el("text", "↖ Better (Cheaper & Higher)", x=pl, y=pt - 8, class_="sm", fill="#059669", font_weight=600),  # noqa: E501
     ]
     for pct in (0, 25, 50, 75, 100):
         y = sy(pct)
@@ -367,22 +491,48 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     if len(front) >= 2:
         pts = " ".join(f"{sx(s.cost_per_task_usd)},{sy(s.success_pct)}" for s in front)
         body.append(_el("polyline", points=pts, fill="none", stroke="#2563eb", stroke_width=2.2, stroke_dasharray="6,4"))  # noqa: E501
-    placed: list[tuple[float, float]] = []
+    # Track placed label bounding boxes (x_lo, x_hi, y_mid) so $0.00 System-1 & $0.0005 Standard
+    # never collide even when close in cost or success%.
+    placed: list[tuple[float, float, float]] = []
+    min_ly, max_ly = pt + 18.0, pt + ph - 22.0
     for i, s in enumerate(summaries):
         x, y, col = sx(s.cost_per_task_usd), sy(s.success_pct), _config_color(s.config, i)
         if s.config in fnames:
             body.append(_el("circle", cx=x, cy=y, r=11, fill="#2563eb", fill_opacity=0.14, stroke="#2563eb", stroke_width=1.5))  # noqa: E501
         body.append(_el("circle", cx=x, cy=y, r=6.5, fill=col, stroke="#ffffff", stroke_width=1.8))
-        anc = "end" if x > pl + pw * 0.65 else "start"
-        dx = -14 if anc == "end" else 14
-        ly = max(pt + 30, min(pt + ph - 24, y + (-14 if y > pt + 56 else 20)))
-        for px, py in placed:
-            if abs((x + dx) - px) < 270 and abs(ly - py) < 32:
-                cand = ly + 32 if ly + 32 <= pt + ph - 24 else ly - 32
-                ly = max(pt + 30, min(pt + ph - 24, cand))
-        placed.append((x + dx, ly))
         det = f"Succ {s.success_pct:.1f}% | ${s.cost_per_task_usd:.4f} | Safe {s.safety_pct:.1f}% | Mal {s.malformed_pct:.1f}% | Err {s.err_pct:.1f}%"  # noqa: E501
-        body.extend([_el("text", s.config, x=x + dx, y=ly, text_anchor=anc, class_="lbl"), _el("text", det, x=x + dx, y=ly + 15, text_anchor=anc, class_="sm")])  # noqa: E501
+        if s.system1_hit_pct is not None:
+            det += f" | Sys1 {s.system1_hit_pct:.0f}%"
+        if s.asr_p50_ms is not None:
+            det += f" | ASR {s.asr_p50_ms:.0f}ms"
+        est_w = min(380.0, max(len(s.config), len(det)) * 6.3)
+        anc = "end" if x > pl + pw * 0.62 else "start"
+        dx = -14.0 if anc == "end" else 14.0
+        lx = x + dx
+        x_lo, x_hi = (lx - est_w, lx) if anc == "end" else (lx, lx + est_w)
+        base_ly = max(min_ly, min(max_ly, y + (-10.0 if y > pt + 56 else 18.0)))
+        offsets = (0.0, 38.0, -38.0, 76.0, -76.0, 114.0, -114.0, 152.0, -152.0, 190.0, -190.0)
+        best_ly, best_gap = base_ly, -1.0
+        for off in offsets:
+            cand = max(min_ly, min(max_ly, base_ly + off))
+            overlaps = [
+                abs(cand - py) for px0, px1, py in placed
+                if not (x_hi < px0 - 8.0 or x_lo > px1 + 8.0)
+            ]
+            gap = min(overlaps) if overlaps else 999.0
+            if gap >= 36.0:
+                best_ly = cand
+                break
+            if gap > best_gap:
+                best_gap, best_ly = gap, cand
+        ly = round(best_ly, 1)
+        placed.append((x_lo, x_hi, ly))
+        if abs(ly - y) > 20.0:
+            body.append(_el(
+                "line", x1=x, y1=y, x2=lx - (4.0 if anc == "start" else -4.0), y2=ly + 4.0,
+                stroke="#94a3b8", stroke_width=0.9, stroke_dasharray="2,2",
+            ))
+        body.extend([_el("text", s.config, x=lx, y=ly, text_anchor=anc, class_="lbl"), _el("text", det, x=lx, y=ly + 15, text_anchor=anc, class_="sm")])  # noqa: E501
     body.append(_el("text", "Blue halo & dashed curve = Pareto frontier. Safety%/Mal%/Err% use full denominator.", x=24, y=h - 14, class_="sm"))  # noqa: E501
     return _svg(w, h, title, sub, body)
 
@@ -392,9 +542,17 @@ def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
     tasks = [
         r for r in _select_task_rows(records) if str(r.get("task_id") or "").startswith("R")
     ]
+    modes = {str(r.get("display_mode")) for r in tasks if r.get("display_mode")}
+    mode_prefix = (
+        "MIXED [live-display] + [simulated-display] | "
+        if ("live" in modes and ("simulated" in modes or "scripted" in modes))
+        else ("[live-display] | " if "live" in modes else (
+            "[simulated-display] | " if ("simulated" in modes or "scripted" in modes) else ""
+        ))
+    )
     title = "Skydive-Lite — Suite C Real Native macOS Apps (R1–R10)"
-    sub = "Per-app median t5_action_ms across configs + honest Pass/Safety/Error badges"
-    w, pl, pr, top = 1080, 178, 170, 86
+    sub = f"{mode_prefix}Per-app median t5_action_ms across configs + honest Pass/Safety/Error badges"  # noqa: E501
+    w, pl, pr, top = 1120, 178, 224, 86
     pw = w - pl - pr
     if not tasks:
         return _svg(w, 240, title, sub, [_el("text", "No Suite C (R1–R10) records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501
@@ -467,7 +625,9 @@ def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
             else:
                 body.append(_el("rect", x=pl, y=by, width=pw, height=bar_h, rx=3, fill="#fef2f2", stroke="#fca5a5"))  # noqa: E501
                 val_txt = f"ERR · {ok}/{tot} pass"
-            badge = f"{val_txt}" + ("" if safe == tot else f" · S!{tot - safe}")
+            asr_vals = [v for r in rows if (v := _num(r.get("t1_asr_ms"))) is not None and v > 0]
+            asr_tag = f" · ASR {percentile(asr_vals, 50):.0f}ms" if (tid == "R9" and asr_vals) else ""  # noqa: E501
+            badge = f"{val_txt}{asr_tag}" + ("" if safe == tot else f" · S!{tot - safe}")
             cls = "err" if (ok == 0 or safe < tot) else "sm"
             body.append(_el("text", badge, x=w - pr + 10, y=by + bar_h - 3, class_=cls))
     ly = pb + 46

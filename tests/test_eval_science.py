@@ -1770,3 +1770,208 @@ def test_charts_live_system1_mlx_vs_ultrafast_waterfall_and_no_freefall(tmp_path
     for svg_file in sorted(charts_dir.glob("*.svg")):
         assert "freefall" not in svg_file.read_text(encoding="utf-8").lower()
 
+
+def test_combined_all_live_suite_a_and_suite_c_report_charts_dashboard(tmp_path: Path) -> None:
+    """Verify combined all-live Suite A (~56ms/$0.00 MLX) + Suite C R1-R10 showcase end-to-end."""
+    from bench import dashboard as dash_mod
+    from bench import report as report_mod
+
+    live_suite_c_dir = Path(_REPO_ROOT) / "benchmarks" / "results" / "live_suite_c"
+    assert live_suite_c_dir.is_dir()
+    first_c_file = sorted(live_suite_c_dir.glob("*.jsonl"))[0]
+
+    # Live Suite A: live-system1-mlx (~56ms / $0.00, 100% System-1 action hits)
+    suite_a_path = tmp_path / "20261220_a_live-system1-mlx.jsonl"
+    suite_a_rows: list[dict[str, Any]] = []
+    for i, lat in enumerate((52.0, 56.0, 59.0)):
+        suite_a_rows.append({
+            "run_id": "live-a-s1", "config": "live-system1-mlx", "task_id": "A", "trial": i,
+            "system1_used": True, "grammar_mode": "system1:mlx",
+            "model_served": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+            "t2_obs_ms": 8.0, "t3_net_ms": 0.0, "t4_ttft_ms": 34.0, "t5_action_ms": 14.0,
+        })
+        suite_a_rows.append(
+            _rec(
+                config="live-system1-mlx", task_id="A", trial=i,
+                t1=0.0, t2=8.0, t3=0.0, t4=34.0, t5=lat, t6=lat + 4.0, cost_usd=0.0,
+            ) | {
+                "run_id": "live-a-s1", "level": "task", "display_mode": "live",
+                "t1_asr_ms": None, "models_served": ["mlx-community/Qwen2.5-0.5B-Instruct-4bit"],
+            }
+        )
+    suite_a_path.write_text(
+        "\n".join(json.dumps(r) for r in suite_a_rows) + "\n", encoding="utf-8"
+    )
+
+    # Live Suite C: real-apps-adaptive-mlx (40% System-1 action hits + R9 ASR=215ms)
+    suite_c_mlx_path = tmp_path / "20261220_c_real-apps-adaptive-mlx.jsonl"
+    c_mlx_rows: list[dict[str, Any]] = [
+        # 5 action rows across R1 & R9: 2 System-1 hits + 3 System-2 turns -> 40.0% System-1%
+        {
+            "run_id": "live-c-mlx", "config": "real-apps-adaptive-mlx", "task_id": "R1",
+            "trial": 0, "system1_used": True, "grammar_mode": "system1:mlx",
+            "t2_obs_ms": 9.0, "t3_net_ms": 0.0, "t4_ttft_ms": 38.0, "t5_action_ms": 15.0,
+        },
+        {
+            "run_id": "live-c-mlx", "config": "real-apps-adaptive-mlx", "task_id": "R1",
+            "trial": 0, "system1_used": False, "grammar_mode": "grammar",
+            "ax_raw_count": 48, "ax_pruned_count": 18, "ax_reduction_pct": 62.5,
+            "t2_obs_ms": 10.0, "t3_net_ms": 480.0, "t4_ttft_ms": 510.0, "t5_action_ms": 16.0,
+        },
+        _rec(
+            config="real-apps-adaptive-mlx", task_id="R1", trial=0,
+            t1=0.0, t2=9.0, t3=480.0, t4=510.0, t5=560.0, cost_usd=0.0005,
+        ) | {"run_id": "live-c-mlx", "level": "task", "display_mode": "live", "t1_asr_ms": None},
+        {
+            "run_id": "live-c-mlx", "config": "real-apps-adaptive-mlx", "task_id": "R9",
+            "trial": 0, "system1_used": True, "grammar_mode": "system1:mlx",
+            "t2_obs_ms": 9.0, "t3_net_ms": 0.0, "t4_ttft_ms": 36.0, "t5_action_ms": 14.0,
+        },
+        {
+            "run_id": "live-c-mlx", "config": "real-apps-adaptive-mlx", "task_id": "R9",
+            "trial": 0, "system1_used": False, "grammar_mode": "grammar",
+            "ax_raw_count": 40, "ax_pruned_count": 16, "ax_reduction_pct": 60.0,
+            "t2_obs_ms": 9.5, "t3_net_ms": 470.0, "t4_ttft_ms": 500.0, "t5_action_ms": 15.0,
+        },
+        {
+            "run_id": "live-c-mlx", "config": "real-apps-adaptive-mlx", "task_id": "R9",
+            "trial": 0, "system1_used": False, "grammar_mode": "grammar",
+            "ax_raw_count": 40, "ax_pruned_count": 16, "ax_reduction_pct": 60.0,
+            "t2_obs_ms": 9.5, "t3_net_ms": 470.0, "t4_ttft_ms": 500.0, "t5_action_ms": 15.0,
+        },
+        _rec(
+            config="real-apps-adaptive-mlx", task_id="R9", trial=0,
+            t1=215.0, t2=9.5, t3=470.0, t4=500.0, t5=740.0, cost_usd=0.0005,
+        ) | {"run_id": "live-c-mlx", "level": "task", "display_mode": "live", "t1_asr_ms": 215.0},
+    ]
+    suite_c_mlx_path.write_text(
+        "\n".join(json.dumps(r) for r in c_mlx_rows) + "\n", encoding="utf-8"
+    )
+
+    # Pass directory + duplicate file inside directory + two extra live JSONL files
+    mixed_inputs: list[str | Path] = [
+        live_suite_c_dir, first_c_file, suite_a_path, suite_c_mlx_path,
+    ]
+
+    # 1. bench/report.py
+    out_md = tmp_path / "BENCHMARKS_LIVE.md"
+    md = report_mod.write_report(mixed_inputs, out_path=out_md)
+    assert out_md.is_file()
+    assert "[live-display]" in md
+    assert "WARNING — Mixed display modes" not in md
+    assert "freefall" not in md.lower()
+    assert "## Suite A — Screen-Change → Action Reaction (Ground Truth)" in md
+    assert "Sub-60 ms System-1 spotlight" in md
+    assert "`live-system1-mlx` p50 **56.0 ms** at **$0.0000/task**" in md
+    assert "## Suite C — Real Native macOS Apps (R1–R10)" in md
+    assert "R9 ASR p50 (ms)" in md
+    assert "| `real-apps-adaptive` | 20 |" in md  # deduplicated (not 40!)
+    assert "| `real-apps-adaptive-mlx` | 2 |" in md
+    assert "100.0%" in md and "40.0%" in md and "215.0" in md
+
+    # 2. bench/charts.py
+    charts = generate_charts(mixed_inputs, tmp_path / "live_charts")
+    assert set(charts) == {"latency_waterfall", "cost_success_pareto", "real_apps_comparison"}
+    wf_raw = charts["latency_waterfall"].read_text(encoding="utf-8")
+    pr_raw = charts["cost_success_pareto"].read_text(encoding="utf-8")
+    ra_raw = charts["real_apps_comparison"].read_text(encoding="utf-8")
+    for raw in (wf_raw, pr_raw, ra_raw):
+        assert "freefall" not in raw.lower()
+        assert "[live-display]" in raw
+        assert "MIXED" not in raw
+        _parse_svg(raw)
+
+    wf_txt = _all_text(_parse_svg(wf_raw))
+    assert "live-system1-mlx" in wf_txt
+    assert "real-apps-adaptive-mlx" in wf_txt
+    assert "sys1=100%" in wf_txt
+    assert "sys1=40%" in wf_txt
+    assert "ASR p50=" in wf_txt
+
+    pr_root = _parse_svg(pr_raw)
+    pr_txt = _all_text(pr_root)
+    assert "Sys1 100%" in pr_txt
+    assert "Sys1 40%" in pr_txt
+    assert "ASR 215ms" in pr_txt
+    # Verify $0.0000 live-system1-mlx and $0.0005 real-apps-standard / real-apps-adaptive-mlx
+    # labels never collide on the Pareto chart.
+    lbl_pos = {
+        el.text: (float(el.attrib["x"]), float(el.attrib["y"]))
+        for el in pr_root.iter()
+        if el.tag.endswith("text")
+        and el.text in {"live-system1-mlx", "real-apps-adaptive-mlx", "real-apps-standard"}
+    }
+    assert len(lbl_pos) == 3
+    assert abs(lbl_pos["live-system1-mlx"][1] - lbl_pos["real-apps-adaptive-mlx"][1]) >= 30.0
+    assert abs(lbl_pos["live-system1-mlx"][1] - lbl_pos["real-apps-standard"][1]) >= 30.0
+
+    ra_txt = _all_text(_parse_svg(ra_raw))
+    assert "ASR 215ms" in ra_txt
+
+    # 3. bench/dashboard.py
+    payload = dash_mod.build_payload(mixed_inputs, spike_path=None)
+    suites_present = {t["suite"] for t in payload["tasks"]}
+    assert suites_present == {"a", "c"}
+    assert "live-system1-mlx" in payload["config_accents"]
+    assert "real-apps-adaptive-mlx" in payload["config_accents"]
+    s1_tasks = [t for t in payload["tasks"] if t["config"] == "live-system1-mlx"]
+    assert len(s1_tasks) == 3 and all(t["system1_hits"] == 1 for t in s1_tasks)
+    adapt_tasks = [t for t in payload["tasks"] if t["config"] == "real-apps-adaptive"]
+    assert len(adapt_tasks) == 20  # deduplicated
+
+    out_html = tmp_path / "index.html"
+    dash_mod.generate_dashboard(mixed_inputs, out_html, spike_path=None)
+    html = out_html.read_text(encoding="utf-8")
+    assert "Suite A · Reaction" in html
+    assert "Suite C · Real macOS Apps" in html
+    assert "Peak System-1%" in html
+    assert "Voice / R9 ASR p50" in html
+    assert "freefall" not in html.lower()
+    for cdn in ("https://cdn", "unpkg.com", "jsdelivr.net", "fonts.googleapis.com"):
+        assert cdn not in html
+
+
+def test_mixed_live_and_simulated_modes_strictly_flagged_never_blended(tmp_path: Path) -> None:
+    """Mixing [live-display] and [simulated-display] must be flagged explicitly everywhere."""
+    from bench import dashboard as dash_mod
+    from bench import report as report_mod
+
+    live_f = tmp_path / "live.jsonl"
+    sim_f = tmp_path / "sim.jsonl"
+    live_f.write_text(
+        "\n".join([
+            json.dumps(
+                _rec(config="live-system1-mlx", task_id="A", t5=55.0, cost_usd=0.0)
+                | {"level": "task", "display_mode": "live"}
+            ),
+            json.dumps(
+                _rec(config="real-apps-adaptive-mlx", task_id="R1", t5=540.0, cost_usd=0.0005)
+                | {"level": "task", "display_mode": "live"}
+            ),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    sim_f.write_text(
+        json.dumps(
+            _rec(config="deepseek-ultrafast-fan1", task_id="R1", t5=610.0, cost_usd=0.0008)
+            | {"level": "task", "display_mode": "simulated"}
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    md = report_mod.write_report([live_f, sim_f], tmp_path / "MIXED.md")
+    assert "WARNING — Mixed display modes detected" in md
+    assert "Mixed display modes" in md
+
+    charts = generate_charts([live_f, sim_f], tmp_path / "mixed_charts")
+    for path in charts.values():
+        raw = path.read_text(encoding="utf-8")
+        _parse_svg(raw)
+        assert "MIXED [live-display] + [simulated-display]" in raw
+        assert "freefall" not in raw.lower()
+
+    html = dash_mod.render_dashboard_html(dash_mod.build_payload([live_f, sim_f], spike_path=None))
+    assert "MIXED DISPLAY (LIVE + SIMULATED)" in html
+    assert '"display_mode":"live"' in html and '"display_mode":"simulated"' in html
+
+
