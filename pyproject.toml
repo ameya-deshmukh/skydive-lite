@@ -60,6 +60,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/skydive_lite", "bench"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"native/macos_bridge.swift" = "skydive_lite/_native/macos_bridge.swift"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]

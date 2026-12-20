@@ -46,6 +46,7 @@ final class State {
     var clientFd: Int32?; var halted = false; var lastEscNs: UInt64 = 0; var seq = 0
     var prevPixels: [UInt8]?; var prevW = 0, prevH = 0, prevBpr = 0
     var axMap: [Int: (AXUIElement, CGRect)] = [:]
+    var hudDefault = false; var hudUsed = false
 }
 let state = State()
 
@@ -272,35 +273,60 @@ func runAsync<T>(_ body: @escaping () async throws -> T) -> Result<T, Error> {
     return result
 }
 
-final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let lock = NSLock()
     var stream: SCStream?; var filter: SCContentFilter?; var config: SCStreamConfiguration?
     let queue = DispatchQueue(label: "skydive.capture")
 
+    private func makeSelfExcludingFilter() async throws -> SCContentFilter? {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: {
+            $0.displayID == CGMainDisplayID()
+        }) ?? content.displays.first else {
+            return nil
+        }
+        let excluded = content.windows.filter { $0.owningApplication?.processID == getpid() }
+        return SCContentFilter(display: display, excludingWindows: excluded)
+    }
+
     func start() {
         let di = mainDisplayInfo(), (tw, th) = targetSize(di)
-        switch runAsync({ try await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnly: true) }) {
+        switch runAsync({ try await self.makeSelfExcludingFilter() }) {
         case .failure(let e): sendError("capture_init_failed", "\(e)"); return
-        case .success(let content):
-            guard let display = content.displays.first(where: {
-                $0.displayID == CGMainDisplayID()
-            }) ?? content.displays.first else {
+        case .success(let maybeFilter):
+            guard let f = maybeFilter else {
                 sendError("capture_init_failed", "no display available"); return
             }
-            let f = SCContentFilter(display: display, excludingWindows: [])
             let cfg = SCStreamConfiguration()
             cfg.width = tw; cfg.height = th
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.showsCursor = true
-            filter = f; config = cfg
+            lock.lock(); filter = f; config = cfg; lock.unlock()
             let s = SCStream(filter: f, configuration: cfg, delegate: self)
             do {
                 try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
                 _ = try runAsync { try await s.startCapture() }.get()
-                stream = s
+                lock.lock(); stream = s; lock.unlock()
             } catch { sendError("capture_start_failed", "\(error)") }
         }
+    }
+
+    func refreshFilterAsync() async {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        guard let f = try? await makeSelfExcludingFilter() else { return }
+        lock.lock()
+        filter = f
+        let currentStream = stream
+        lock.unlock()
+        if let s = currentStream {
+            do { try await s.updateContentFilter(f) } catch {}
+        }
+    }
+
+    func refreshFilter() {
+        Task { await self.refreshFilterAsync() }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
@@ -325,6 +351,285 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 }
 var captureRef: Capture?
 
+// MARK: - Translucent Click-Through HUD Overlay
+
+func hudAccentColor(_ style: String) -> NSColor {
+    switch style.lowercased() {
+    case "live":
+        return NSColor(srgbRed: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0, alpha: 1.0)
+    case "dry_run":
+        return NSColor(srgbRed: 6.0 / 255.0, green: 182.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    case "block", "halt":
+        return NSColor(srgbRed: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0, alpha: 1.0)
+    case "vlm":
+        return NSColor(srgbRed: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+    default: // "info", "fanout", etc.
+        return NSColor(srgbRed: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 1.0)
+    }
+}
+
+final class HudView: NSView {
+    var actionRect: CGRect?
+    var actionCrosshair = false
+    var actionLabel: String?
+    var actionStyle = "dry_run"
+    var bannerText: String?
+    var bannerStyle = "info"
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        dirtyRect.fill(using: .copy)
+
+        if let r = actionRect {
+            let accent = hudAccentColor(actionStyle)
+            let rad = min(10.0, min(r.width, r.height) * 0.25)
+            let halo = NSBezierPath(
+                roundedRect: r.insetBy(dx: -2.0, dy: -2.0), xRadius: rad + 2.0, yRadius: rad + 2.0)
+            accent.withAlphaComponent(0.22).setStroke()
+            halo.lineWidth = 6.0
+            halo.stroke()
+
+            let box = NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad)
+            accent.withAlphaComponent(0.14).setFill()
+            box.fill()
+            accent.withAlphaComponent(0.95).setStroke()
+            box.lineWidth = 3.0
+            box.stroke()
+
+            if actionCrosshair {
+                let dot = NSBezierPath(
+                    ovalIn: CGRect(x: r.midX - 3.0, y: r.midY - 3.0, width: 6.0, height: 6.0))
+                accent.withAlphaComponent(0.95).setFill()
+                dot.fill()
+            }
+            if let label = actionLabel, !label.isEmpty {
+                drawPill(label, accent: accent, fontSize: 12.0, anchorRect: r, topBanner: false)
+            }
+        } else if let label = actionLabel, !label.isEmpty {
+            let accent = hudAccentColor(actionStyle)
+            drawPill(label, accent: accent, fontSize: 12.0, anchorRect: nil, topBanner: false)
+        }
+
+        if let banner = bannerText, !banner.isEmpty {
+            let accent = hudAccentColor(bannerStyle)
+            drawPill(banner, accent: accent, fontSize: 13.0, anchorRect: nil, topBanner: true)
+        }
+    }
+
+    private func drawPill(_ rawText: String, accent: NSColor, fontSize: CGFloat,
+                          anchorRect: CGRect?, topBanner: Bool) {
+        let text = rawText.count > 72 ? String(rawText.prefix(71)) + "…" : rawText
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
+        let fg = NSColor(srgbRed: 248.0 / 255.0, green: 250.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
+        let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: fg])
+        let sz = attr.size()
+        let padX: CGFloat = 12.0, padY: CGFloat = 6.0, dotD: CGFloat = 8.0, gap: CGFloat = 8.0
+        let w = min(max(40.0, bounds.width - 24.0), sz.width + padX * 2.0 + dotD + gap)
+        let h = sz.height + padY * 2.0
+        let x: CGFloat
+        let y: CGFloat
+        if topBanner {
+            x = (bounds.width - w) * 0.5
+            y = max(12.0, bounds.height - 52.0 - h)
+        } else if let r = anchorRect {
+            x = max(12.0, min(r.midX - w * 0.5, bounds.width - w - 12.0))
+            let above = r.maxY + 8.0
+            let below = r.minY - h - 8.0
+            if above + h <= bounds.height - 60.0 {
+                y = above
+            } else if below >= 12.0 {
+                y = below
+            } else {
+                y = max(12.0, min(above, bounds.height - h - 12.0))
+            }
+        } else {
+            x = (bounds.width - w) * 0.5
+            y = min(84.0, max(12.0, bounds.height - h - 12.0))
+        }
+        let pillRect = CGRect(x: x, y: y, width: w, height: h)
+        let pill = NSBezierPath(roundedRect: pillRect, xRadius: h * 0.5, yRadius: h * 0.5)
+        let bg = NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.90)
+        bg.setFill()
+        pill.fill()
+        accent.withAlphaComponent(0.95).setStroke()
+        pill.lineWidth = 1.5
+        pill.stroke()
+        let dotRect = CGRect(
+            x: pillRect.minX + padX, y: pillRect.midY - dotD * 0.5, width: dotD, height: dotD)
+        accent.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+        let textX = dotRect.maxX + gap
+        let textY = pillRect.midY - sz.height * 0.5
+        attr.draw(at: NSPoint(x: textX, y: textY))
+    }
+}
+
+@MainActor
+final class HudOverlay {
+    private var window: NSWindow?
+    private var view: HudView?
+    private var actionHideWork: DispatchWorkItem?
+    private var bannerHideWork: DispatchWorkItem?
+    private var filterSynced = false
+
+    nonisolated init() {}
+
+    @discardableResult
+    func prepare() -> Bool {
+        if let win = window {
+            syncWindowFrame(win)
+            return false
+        }
+        let di = mainDisplayInfo()
+        let frame = NSRect(x: 0, y: 0, width: di.widthPts, height: di.heightPts)
+        let win = NSWindow(
+            contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.level = .statusBar
+        win.ignoresMouseEvents = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.isReleasedWhenClosed = false
+        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // Keep default sharingType so QuickTime/Screen Studio captures the HUD;
+        // our own Capture excludes getpid() windows via SCContentFilter.
+        let v = HudView(frame: NSRect(origin: .zero, size: frame.size))
+        v.autoresizingMask = [.width, .height]
+        win.contentView = v
+        win.orderFrontRegardless()
+        self.window = win
+        self.view = v
+        return true
+    }
+
+    func markFilterSynced() {
+        filterSynced = true
+    }
+
+    func ensureOnScreen() {
+        if let win = window {
+            syncWindowFrame(win)
+            win.orderFrontRegardless()
+        }
+    }
+
+    private func syncWindowFrame(_ win: NSWindow) {
+        let di = mainDisplayInfo()
+        let target = NSRect(x: 0, y: 0, width: di.widthPts, height: di.heightPts)
+        if win.frame != target {
+            win.setFrame(target, display: false)
+        }
+    }
+
+    private func toAppKitRect(_ rect: CGRect) -> CGRect {
+        let di = mainDisplayInfo()
+        let pad: CGFloat = 4.0
+        let rawX = rect.minX - di.origin.x
+        let rawY = di.heightPts - (rect.maxY - di.origin.y)
+        let rawMaxX = rect.maxX - di.origin.x
+        let rawMaxY = di.heightPts - (rect.minY - di.origin.y)
+        let x1 = max(pad, min(rawX, max(pad, di.widthPts - pad - 16.0)))
+        let y1 = max(pad, min(rawY, max(pad, di.heightPts - pad - 16.0)))
+        let x2 = max(x1 + 16.0, min(rawMaxX, di.widthPts - pad))
+        let y2 = max(y1 + 16.0, min(rawMaxY, di.heightPts - pad))
+        return CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
+    }
+
+    private func triggerRedraw(created: Bool) {
+        if created && !filterSynced, let cap = captureRef {
+            filterSynced = true
+            Task {
+                await cap.refreshFilterAsync()
+                self.flushView()
+            }
+            return
+        }
+        flushView()
+    }
+
+    private func flushView() {
+        guard let win = window, let v = view else { return }
+        syncWindowFrame(win)
+        win.orderFrontRegardless()
+        v.needsDisplay = true
+        v.displayIfNeeded()
+    }
+
+    private func presentAction(rect: CGRect?, crosshair: Bool, label: String,
+                               style: String, durationMs: Int) {
+        let created = prepare()
+        guard let v = view else { return }
+        v.actionRect = rect.map { toAppKitRect($0) }
+        v.actionCrosshair = crosshair
+        v.actionLabel = label
+        v.actionStyle = style
+        actionHideWork?.cancel()
+        let ms = max(100, min(durationMs, 10_000))
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.clearAction()
+            }
+        }
+        actionHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: work)
+        triggerRedraw(created: created)
+    }
+
+    private func clearAction() {
+        guard let v = view else { return }
+        v.actionRect = nil
+        v.actionCrosshair = false
+        v.actionLabel = nil
+        flushView()
+    }
+
+    private func presentBanner(text: String, style: String, durationMs: Int) {
+        let created = prepare()
+        guard let v = view else { return }
+        v.bannerText = text
+        v.bannerStyle = style
+        bannerHideWork?.cancel()
+        let ms = max(100, min(durationMs, 10_000))
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.clearBanner()
+            }
+        }
+        bannerHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: work)
+        triggerRedraw(created: created)
+    }
+
+    private func clearBanner() {
+        guard let v = view else { return }
+        v.bannerText = nil
+        flushView()
+    }
+
+    nonisolated func showAction(rect: CGRect?, crosshair: Bool, label: String,
+                                style: String, durationMs: Int = 700) {
+        state.lock.lock(); state.hudUsed = true; state.lock.unlock()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.presentAction(rect: rect, crosshair: crosshair, label: label,
+                                   style: style, durationMs: durationMs)
+            }
+        }
+    }
+
+    nonisolated func showBanner(text: String, style: String, durationMs: Int = 1000) {
+        state.lock.lock(); state.hudUsed = true; state.lock.unlock()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.presentBanner(text: text, style: style, durationMs: durationMs)
+            }
+        }
+    }
+}
+let hud = HudOverlay()
+
 // MARK: - Commands
 
 func doctorDict() -> [String: Any] {
@@ -339,7 +644,13 @@ func handleSnapshot() {
     guard CGPreflightScreenCaptureAccess() else {
         sendError("screen_recording_denied", "Screen Recording permission not granted"); return
     }
-    guard let cap = captureRef, let filter = cap.filter, let cfg = cap.config else {
+    guard let cap = captureRef else {
+        sendError("capture_not_ready", "capture stream not initialized"); return
+    }
+    cap.lock.lock()
+    let filter = cap.filter, cfg = cap.config
+    cap.lock.unlock()
+    guard let filter = filter, let cfg = cfg else {
         sendError("capture_not_ready", "capture stream not initialized"); return
     }
     switch runAsync({ try await SCScreenshotManager.captureImage(
@@ -489,10 +800,96 @@ func executeAction(_ op: String, _ action: [String: Any]) -> String? {
     }
 }
 
+func focusedElementRect() -> (CGRect, Bool)? {
+    let sys = AXUIElementCreateSystemWide()
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+          let elRef = ref, CFGetTypeID(elRef) == AXUIElementGetTypeID()
+    else { return nil }
+    let el = elRef as! AXUIElement
+    let isSecure = axString(el, kAXRoleAttribute as String) == "AXSecureTextField"
+    guard let f = axFrame(el), f.width >= 8, f.height >= 8 else { return nil }
+    let di = mainDisplayInfo()
+    let displayRect = CGRect(
+        x: di.origin.x, y: di.origin.y, width: di.widthPts, height: di.heightPts)
+    guard displayRect.intersects(f) else { return nil }
+    if f.width > di.widthPts * 0.85 && f.height > di.heightPts * 0.85 { return nil }
+    return (f, isSecure)
+}
+
+func showHudForAction(_ op: String, _ action: [String: Any], dryRun: Bool, customLabel: String?) {
+    let mode = dryRun ? "DRY-RUN" : "LIVE"
+    let style = dryRun ? "dry_run" : "live"
+    var rect: CGRect? = nil
+    var crosshair = false
+    var fallbackLabel = "\(mode) · \(op)"
+
+    switch op {
+    case "CLICK_AX", "DBLCLICK_AX":
+        if let id = action["id"] as? Int {
+            fallbackLabel = "\(mode) · \(op) #\(id)"
+            state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
+            if let (_, r) = entry { rect = r.insetBy(dx: -3, dy: -3) }
+        }
+    case "CLICK_XY":
+        if let x = action["x"] as? Int, let y = action["y"] as? Int {
+            let pt = screenPoint(Double(x), Double(y))
+            rect = CGRect(x: pt.x - 22, y: pt.y - 22, width: 44, height: 44)
+            crosshair = true
+            fallbackLabel = "\(mode) · CLICK_XY (\(x),\(y))"
+        }
+    case "SCROLL":
+        if let x = action["x"] as? Int, let y = action["y"] as? Int {
+            let pt = screenPoint(Double(x), Double(y))
+            rect = CGRect(x: pt.x - 22, y: pt.y - 22, width: 44, height: 44)
+            crosshair = true
+            if let delta = action["delta"] as? Int {
+                fallbackLabel = "\(mode) · SCROLL \(delta)"
+            }
+        }
+    case "TYPE":
+        let focused = focusedElementRect()
+        if let (r, isSecure) = focused {
+            rect = r.insetBy(dx: -3, dy: -3)
+            if isSecure {
+                fallbackLabel = "\(mode) · TYPE ••••"
+            } else if let text = action["text"] as? String {
+                let preview = text.count > 22 ? String(text.prefix(21)) + "…" : text
+                fallbackLabel = "\(mode) · TYPE \"\(preview)\""
+            }
+        } else if let text = action["text"] as? String {
+            let preview = text.count > 22 ? String(text.prefix(21)) + "…" : text
+            fallbackLabel = "\(mode) · TYPE \"\(preview)\""
+        }
+    case "HOTKEY", "PRESS":
+        if let key = action["key"] as? String {
+            fallbackLabel = "\(mode) · \(op) \(key)"
+        }
+    case "FOCUS":
+        if let text = action["text"] as? String {
+            fallbackLabel = "\(mode) · FOCUS \(text)"
+        }
+    default:
+        break
+    }
+
+    let label: String
+    if let custom = customLabel,
+       !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        label = custom
+    } else {
+        label = fallbackLabel
+    }
+    hud.showAction(rect: rect, crosshair: crosshair, label: label, style: style, durationMs: 700)
+}
+
 func handleExec(_ msg: [String: Any]) {
     let cmdId = msg["cmd_id"] as? String ?? ""
     let dryRun = (msg["dry_run"] as? Bool) ?? true
     let allowApps = msg["allow_apps"] as? [String] ?? []
+    state.lock.lock(); let defaultHud = state.hudDefault; state.lock.unlock()
+    let showHud = (msg["hud"] as? Bool) ?? defaultHud
+    let hudLabel = msg["hud_label"] as? String
     func ack(_ ok: Bool, _ detail: String) {
         sendJSON(["type": "ack", "cmd_id": cmdId, "dry_run": dryRun, "ok": ok,
                   "detail": detail, "ts_ns": nowNs()])
@@ -505,16 +902,37 @@ func handleExec(_ msg: [String: Any]) {
         let app = NSWorkspace.shared.frontmostApplication
         let name = app?.localizedName ?? "", bid = app?.bundleIdentifier ?? ""
         if !allowApps.contains(name) && !allowApps.contains(bid) {
+            if showHud {
+                hud.showBanner(
+                    text: "BLOCKED · \(name.isEmpty ? "APP" : name)",
+                    style: "block", durationMs: 900)
+            }
             ack(false, "app_not_allowed:\(name)"); return
         }
     }
     if dryRun {
         // Dry-run invariant: NEVER post OS events. Log the synthetic event only.
+        if showHud { showHudForAction(op, action, dryRun: true, customLabel: hudLabel) }
         FileHandle.standardError.write(
             "[dry-run] exec \(op) \(action)\n".data(using: .utf8)!)
         ack(true, "dry_run"); return
     }
+    if showHud { showHudForAction(op, action, dryRun: false, customLabel: hudLabel) }
     if let err = executeAction(op, action) { ack(false, err) } else { ack(true, "ok") }
+}
+
+func handleHudBanner(_ msg: [String: Any]) {
+    let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let style = msg["style"] as? String ?? "info"
+    let durationMs = (msg["duration_ms"] as? Int)
+        ?? (msg["duration_ms"] as? Double).map { Int($0) } ?? 1000
+    if !text.isEmpty {
+        hud.showBanner(text: text, style: style, durationMs: durationMs)
+    }
+    if let cmdId = msg["cmd_id"] as? String {
+        sendJSON(["type": "ack", "cmd_id": cmdId, "dry_run": true, "ok": true,
+                  "detail": "hud_banner", "ts_ns": nowNs()])
+    }
 }
 
 func handleMessage(_ msg: [String: Any]) {
@@ -527,6 +945,7 @@ func handleMessage(_ msg: [String: Any]) {
         sendJSON(d)
     case "snapshot": handleSnapshot()
     case "exec": handleExec(msg)
+    case "hud_banner": handleHudBanner(msg)
     default: sendError("unknown_type", "\(msg["type"] ?? "")")
     }
 }
@@ -543,9 +962,13 @@ func triggerHalt() {
     }
     state.lock.lock()
     let wasHalted = state.halted
+    let hudActive = state.hudDefault || state.hudUsed
     state.halted = true; state.lastEscNs = 0
     state.lock.unlock()
     if !wasHalted { sendJSON(["type": "halt", "reason": "esc_esc", "ts_ns": nowNs()]) }
+    if hudActive {
+        hud.showBanner(text: "ESC-ESC HALTED <600ms", style: "halt", durationMs: 1500)
+    }
 }
 
 func handleEscape() {
@@ -636,16 +1059,33 @@ let args = CommandLine.arguments
 if args.contains("--doctor") { printDoctorAndExit() }
 guard let socketIdx = args.firstIndex(of: "--socket"), socketIdx + 1 < args.count else {
     FileHandle.standardError.write(
-        "usage: macos_bridge --doctor | --socket <path>\n".data(using: .utf8)!)
+        "usage: macos_bridge --doctor | --socket <path> [--hud]\n".data(using: .utf8)!)
     exit(2)
+}
+let hudDefault = args.contains("--hud")
+state.lock.lock(); state.hudDefault = hudDefault; state.lock.unlock()
+
+let app = NSApplication.shared
+_ = app.setActivationPolicy(.accessory)
+if hudDefault {
+    hud.prepare()
 }
 startServer(args[socketIdx + 1])
 startEscTap()
 if CGPreflightScreenCaptureAccess() {
     let cap = Capture(); captureRef = cap; cap.start()
+    if hudDefault {
+        hud.markFilterSynced()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                hud.ensureOnScreen()
+                captureRef?.refreshFilter()
+            }
+        }
+    }
 } else {
     FileHandle.standardError.write(
         "[bridge] screen recording permission not granted; capture disabled\n"
             .data(using: .utf8)!)
 }
-RunLoop.main.run()
+app.run()

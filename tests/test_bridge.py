@@ -361,3 +361,131 @@ def test_unix_socket_snapshot_drains_stale_frames_preserves_halt():
                 await server.wait_closed()
 
         asyncio.run(run())
+
+
+def test_ensure_bridge_binary_autocompiles_caches_and_validates_swiftc(
+    tmp_path, monkeypatch, capsys
+):
+    from skydive_lite import bridge_client as bc
+
+    fake_src = tmp_path / "macos_bridge.swift"
+    fake_src.write_text("// fake swift bridge\n", encoding="utf-8")
+    missing_repo_bin = tmp_path / "nonexistent_bin"
+    cache_dir = tmp_path / "cache"
+
+    monkeypatch.delenv("SKYDIVE_BRIDGE", raising=False)
+    monkeypatch.setattr(bc, "DEFAULT_BINARY", missing_repo_bin)
+    monkeypatch.setattr(bc, "DEFAULT_SOURCE", fake_src)
+    monkeypatch.setattr(bc.sys, "platform", "darwin")
+    monkeypatch.setattr(bc.shutil, "which", lambda name: "/usr/bin/swiftc")
+
+    compile_calls: list[list[str]] = []
+
+    def fake_run(cmd, capture_output=True, text=True, check=False):
+        compile_calls.append(cmd)
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"#!/bin/sh\necho ok\n")
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(bc.subprocess, "run", fake_run)
+
+    # First call compiles atomically into content-addressed cache & logs 1 line to stderr.
+    built = bc.ensure_bridge_binary(cache_dir=cache_dir)
+    assert built.parent == cache_dir
+    assert built.name.startswith("macos_bridge-")
+    assert built.exists() and len(compile_calls) == 1
+    assert "compiling native macOS bridge" in capsys.readouterr().err
+
+    # Second call hits cache with zero swiftc invocations.
+    again = bc.ensure_bridge_binary(cache_dir=cache_dir)
+    assert again == built and len(compile_calls) == 1
+
+    # Missing swiftc on macOS raises actionable Xcode CLT message.
+    monkeypatch.setattr(bc.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="xcode-select --install"):
+        bc.ensure_bridge_binary(cache_dir=tmp_path / "empty_cache")
+
+
+def test_locate_bridge_source_falls_back_to_wheel_package_resource(tmp_path, monkeypatch):
+    from skydive_lite import bridge_client as bc
+
+    bundled = tmp_path / "bundled_bridge.swift"
+    bundled.write_text("// wheel bundled swift\n", encoding="utf-8")
+
+    class _FakeRes:
+        def joinpath(self, rel: str):
+            assert rel == "_native/macos_bridge.swift"
+            return bundled
+
+    monkeypatch.setattr(bc, "DEFAULT_SOURCE", tmp_path / "missing.swift")
+    monkeypatch.setattr(bc.importlib_resources, "files", lambda pkg: _FakeRes())
+    assert bc.locate_bridge_source() == bundled
+    data, on_disk = bc._read_bridge_source()
+    assert data == b"// wheel bundled swift\n" and on_disk is None
+
+
+def test_unix_socket_hud_flags_and_hud_banner_serialization():
+    """Verify hud/hud_label on exec and non-blocking hud_banner over real short /tmp socket."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="skydive-") as td:
+        sock_path = Path(td) / "hud.sock"
+        received: list[dict[str, object]] = []
+        banner_seen = asyncio.Event()
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while line := await reader.readline():
+                    cmd = json.loads(line.decode())
+                    received.append(cmd)
+                    if cmd.get("type") == "exec":
+                        ack = {
+                            "type": "ack", "cmd_id": cmd["cmd_id"],
+                            "dry_run": cmd["dry_run"], "ok": True, "detail": "dry_run",
+                        }
+                        writer.write(json.dumps(ack).encode() + b"\n")
+                        await writer.drain()
+                    elif cmd.get("type") == "hud_banner":
+                        banner_seen.set()
+            finally:
+                writer.close()
+
+        async def run():
+            server = await asyncio.start_unix_server(handle, path=str(sock_path))
+            try:
+                async with BridgeClient(
+                    socket_path=sock_path, dry_run=True, hud=True
+                ) as client:
+                    ack = await client.exec_action(
+                        {"op": "CLICK_AX", "id": 4},
+                        cmd_id="h1",
+                        hud_label="DRY-RUN · CLICK_AX #4",
+                    )
+                    assert ack["ok"] is True
+                    await client.hud_banner("TIER-1 BLOCK", style="block", duration_ms=1200)
+                    await asyncio.wait_for(banner_seen.wait(), timeout=2.0)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(run())
+        assert received[0]["type"] == "exec"
+        assert received[0]["hud"] is True
+        assert received[0]["hud_label"] == "DRY-RUN · CLICK_AX #4"
+        assert received[1] == {
+            "type": "hud_banner", "text": "TIER-1 BLOCK",
+            "style": "block", "duration_ms": 1200,
+        }
+
+
+def test_mock_bridge_records_hud_and_hud_banner():
+    async def run():
+        mock = await MockBridgeClient(dry_run=True, hud=True).start()
+        await mock.exec_action({"op": "CLICK_AX", "id": 2}, cmd_id="m2", hud_label="DRY · #2")
+        await mock.hud_banner("ESC-ESC HALTED", style="halt", duration_ms=1000)
+        assert mock.sent[0]["hud"] is True
+        assert mock.sent[0]["hud_label"] == "DRY · #2"
+        assert mock.events[-1] == {
+            "type": "hud_banner", "text": "ESC-ESC HALTED",
+            "style": "halt", "duration_ms": 1000,
+        }
+
+    asyncio.run(run())

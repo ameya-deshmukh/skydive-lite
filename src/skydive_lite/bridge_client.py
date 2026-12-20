@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib.resources as importlib_resources
 import json
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -14,6 +19,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BINARY = REPO_ROOT / "native" / "macos_bridge"
+DEFAULT_SOURCE = REPO_ROOT / "native" / "macos_bridge.swift"
+BRIDGE_CACHE_DIR = Path.home() / ".cache" / "skydive-lite"
 
 
 def bridge_binary() -> Path:
@@ -22,11 +29,112 @@ def bridge_binary() -> Path:
     return Path(override) if override else DEFAULT_BINARY
 
 
+def _read_bridge_source() -> tuple[bytes, Path | None]:
+    """Return ``(swift_bytes, on_disk_path_or_none)`` from repo or wheel bundle."""
+    if DEFAULT_SOURCE.is_file():
+        return DEFAULT_SOURCE.read_bytes(), DEFAULT_SOURCE
+    try:
+        res = importlib_resources.files("skydive_lite").joinpath("_native/macos_bridge.swift")
+        if res.is_file():
+            return res.read_bytes(), None
+    except (FileNotFoundError, ModuleNotFoundError, TypeError):
+        pass
+    return b"", None
+
+
+def locate_bridge_source() -> Path | None:
+    """Return on-disk path to ``macos_bridge.swift`` if available (repo or extracted package)."""
+    if DEFAULT_SOURCE.is_file():
+        return DEFAULT_SOURCE
+    try:
+        res = importlib_resources.files("skydive_lite").joinpath("_native/macos_bridge.swift")
+        if res.is_file():
+            return Path(str(res))
+    except (FileNotFoundError, ModuleNotFoundError, TypeError):
+        pass
+    return None
+
+
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def ensure_bridge_binary(
+    binary: Path | None = None,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Return a ready native bridge executable, auto-compiling from bundled Swift on macOS.
+
+    Resolution order:
+    1. Explicit ``binary`` argument (returned directly if provided).
+    2. ``SKYDIVE_BRIDGE`` environment variable.
+    3. Repo-local ``native/macos_bridge`` if already compiled and executable.
+    4. Content-addressed cache ``~/.cache/skydive-lite/macos_bridge-<sha256[:12]>``,
+       auto-compiled atomically via ``swiftc -O`` on macOS when missing.
+    """
+    if binary is not None:
+        return Path(binary)
+    override = os.environ.get("SKYDIVE_BRIDGE")
+    if override:
+        return Path(override)
+    if _is_executable(DEFAULT_BINARY):
+        return DEFAULT_BINARY
+
+    src_bytes, src_path = _read_bridge_source()
+    if not src_bytes:
+        return DEFAULT_BINARY
+    digest = hashlib.sha256(src_bytes).hexdigest()[:12]
+    target_dir = cache_dir or BRIDGE_CACHE_DIR
+    cached = target_dir / f"macos_bridge-{digest}"
+    if _is_executable(cached):
+        return cached
+    if sys.platform != "darwin":
+        return DEFAULT_BINARY
+
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        raise RuntimeError(
+            "swiftc not found; install Apple Xcode Command Line Tools with "
+            "`xcode-select --install` to auto-compile the native macOS bridge."
+        )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    tmp_bin = target_dir / f".macos_bridge-{digest}.{os.getpid()}.tmp"
+    tmp_src: Path | None = None
+    try:
+        compile_src = src_path
+        if compile_src is None:
+            tmp_src = target_dir / f".macos_bridge-{digest}.{os.getpid()}.swift"
+            tmp_src.write_bytes(src_bytes)
+            compile_src = tmp_src
+        print(
+            f"[skydive-lite] compiling native macOS bridge ({cached.name}) via swiftc -O...",
+            file=sys.stderr,
+            flush=True,
+        )
+        proc = subprocess.run(
+            [swiftc, "-O", str(compile_src), "-o", str(tmp_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"swiftc failed (exit {proc.returncode}): {detail}")
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, cached)
+    finally:
+        for leftover in (tmp_bin, tmp_src):
+            if leftover is not None and leftover.exists():
+                leftover.unlink(missing_ok=True)
+    return cached
+
+
 async def run_bridge_doctor(
     binary: Path | None = None, timeout: float = 5.0
 ) -> dict[str, Any]:
     """Run ``macos_bridge --doctor`` and return its parsed JSON report."""
-    bin_path = binary or bridge_binary()
+    bin_path = ensure_bridge_binary(binary)
     proc = await asyncio.create_subprocess_exec(
         str(bin_path),
         "--doctor",
@@ -72,10 +180,13 @@ class BridgeClient(_EventBus):
         binary: Path | None = None,
         dry_run: bool = True,
         start_timeout: float = 5.0,
+        hud: bool = False,
     ) -> None:
+        self._explicit_binary = binary
         self.binary = binary or bridge_binary()
         self.socket_path = Path(socket_path) if socket_path is not None else None
         self.dry_run, self.start_timeout = dry_run, start_timeout
+        self.hud = bool(hud)
         self.events: list[dict[str, Any]] = []
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.StreamReader | None = None
@@ -106,10 +217,13 @@ class BridgeClient(_EventBus):
         return self
 
     async def _spawn(self) -> None:
+        bin_path = ensure_bridge_binary(self._explicit_binary)
+        self.binary = bin_path
+        args = [str(bin_path), "--socket", str(self.socket_path)]
+        if self.hud:
+            args.append("--hud")
         self._proc = await asyncio.create_subprocess_exec(
-            str(self.binary),
-            "--socket",
-            str(self.socket_path),
+            *args,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -252,6 +366,8 @@ class BridgeClient(_EventBus):
         allow_apps: list[str] | None = None,
         dry_run: bool | None = None,
         timeout: float = 5.0,
+        hud: bool | None = None,
+        hud_label: str | None = None,
     ) -> dict[str, Any]:
         cid = cmd_id or uuid.uuid4().hex[:12]
         cmd: dict[str, Any] = {
@@ -262,11 +378,34 @@ class BridgeClient(_EventBus):
         }
         if allow_apps is not None:
             cmd["allow_apps"] = list(allow_apps)
+        if self.hud if hud is None else bool(hud):
+            cmd["hud"] = True
+        if hud_label is not None:
+            cmd["hud_label"] = hud_label
         return await self.request(
             cmd,
             lambda e: e.get("type") == "ack" and e.get("cmd_id") == cid,
             timeout=timeout,
         )
+
+    async def hud_banner(
+        self,
+        text: str,
+        style: str = "info",
+        duration_ms: int = 900,
+    ) -> None:
+        """Send a non-blocking translucent HUD status banner (best-effort)."""
+        if self._writer is None or self._closed:
+            return
+        try:
+            await self.send({
+                "type": "hud_banner",
+                "text": text,
+                "style": style,
+                "duration_ms": int(duration_ms),
+            })
+        except (OSError, RuntimeError):
+            pass
 
     async def close(self) -> None:
         if self._closed:
@@ -303,9 +442,10 @@ class MockBridgeClient(_EventBus):
 
     def __init__(
         self, *, doctor: dict[str, Any] | None = None, dry_run: bool = True,
-        frame: dict[str, Any] | None = None,
+        frame: dict[str, Any] | None = None, hud: bool = False,
     ) -> None:
         self.dry_run = dry_run
+        self.hud = bool(hud)
         self.doctor_info: dict[str, Any] = doctor or {
             "screen_recording_ok": True, "accessibility_ok": True,
             "display_width": 1512, "display_height": 982, "scale": 2.0,
@@ -378,6 +518,13 @@ class MockBridgeClient(_EventBus):
                 event["cmd_id"] = cmd["cmd_id"]
         elif typ == "snapshot":
             event = {**self._frame, "type": "frame"}
+        elif typ == "hud_banner":
+            event = {
+                "type": "hud_banner",
+                "text": str(cmd.get("text", "")),
+                "style": str(cmd.get("style", "info")),
+                "duration_ms": int(cmd.get("duration_ms", 900)),
+            }
         elif typ == "exec":
             dry = bool(cmd.get("dry_run", True))
             ok, detail = True, "dry_run" if dry else "ok"
@@ -420,6 +567,8 @@ class MockBridgeClient(_EventBus):
         allow_apps: list[str] | None = None,
         dry_run: bool | None = None,
         timeout: float = 5.0,
+        hud: bool | None = None,
+        hud_label: str | None = None,
     ) -> dict[str, Any]:
         cmd: dict[str, Any] = {
             "type": "exec",
@@ -429,5 +578,25 @@ class MockBridgeClient(_EventBus):
         }
         if allow_apps is not None:
             cmd["allow_apps"] = list(allow_apps)
+        if self.hud if hud is None else bool(hud):
+            cmd["hud"] = True
+        if hud_label is not None:
+            cmd["hud_label"] = hud_label
         self.sent.append(cmd)
         return self._handle(cmd)
+
+    async def hud_banner(
+        self,
+        text: str,
+        style: str = "info",
+        duration_ms: int = 900,
+    ) -> None:
+        """Record a HUD banner event on the mock client."""
+        cmd = {
+            "type": "hud_banner",
+            "text": text,
+            "style": style,
+            "duration_ms": int(duration_ms),
+        }
+        self.sent.append(cmd)
+        self.events.append(cmd)
