@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-qa:
+    name: Linux Lint, Tests & Open-Weights Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies (frozen)
+        run: uv sync --frozen
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Run Linux-compatible pytest suites
+        run: >
+          uv run pytest -q -rs -k "not (
+          test_bridge_binary_exists_and_executable
+          or test_bridge_doctor_cli_outputs_valid_json
+          or test_socket_
+          or test_cli_doctor_exits_zero_with_json
+          or (test_scenario_passes_end_to_end and T8)
+          or test_asr_stub_transcript_is_deterministic
+          )"
+
+      - name: Privacy & open-weights static check
+        run: |
+          uv run python - <<'PY'
+          import re
+          from pathlib import Path
+          from skydive_lite.config import ModelNotAllowedError, assert_open_weights_model
+
+          root = Path(".")
+          scan_targets = [
+              root / "src",
+              root / "bench",
+              root / "native",
+              root / "scripts",
+              root / "docs",
+              root / "README.md",
+              root / "SPECS.md",
+          ]
+          forbidden = [
+              ("personal_home_path", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+              ("hardcoded_api_key", re.compile(r"\b(?:fw_[A-Za-z0-9]{10,}|sk-(?:ant|proj)-[A-Za-z0-9]{10,})\b")),
+              (
+                  "closed_provider_endpoint",
+                  re.compile(
+                      r"api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com",
+                      re.IGNORECASE,
+                  ),
+              ),
+          ]
+
+          violations: list[str] = []
+          for target in scan_targets:
+              if not target.exists():
+                  continue
+              files = [target] if target.is_file() else sorted(target.rglob("*"))
+              for path in files:
+                  if not path.is_file() or "__pycache__" in path.parts:
+                      continue
+                  if path.suffix in {".pyc", ".png", ".jpg", ".jpeg", ".wav", ".bin"}:
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  for rule, pattern in forbidden:
+                      for match in pattern.finditer(text):
+                          line_no = text.count("\n", 0, match.start()) + 1
+                          violations.append(f"{path}:{line_no}: {rule} ({match.group(0)!r})")
+
+          assert not violations, "Privacy/open-weights violations:\n" + "\n".join(violations)
+
+          # Verify runtime open-weights allowlist enforcement.
+          assert_open_weights_model("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast")
+          assert_open_weights_model("auto")
+          for blocked in ("gpt-4o", "claude-3-5-sonnet", "gemini-2.5-pro", "openai/o3"):
+              try:
+                  assert_open_weights_model(blocked)
+              except ModelNotAllowedError:
+                  continue
+              raise AssertionError(f"Expected closed model {blocked!r} to be rejected")
+
+          print("Privacy & open-weights static check passed.")
+          PY
+
+  macos-bridge-build:
+    name: macOS Native Bridge Build & Tests
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies (frozen)
+        run: uv sync --frozen
+
+      - name: Compile native macOS bridge
+        run: swiftc -O native/macos_bridge.swift -o native/macos_bridge
+
+      - name: Verify bridge --doctor JSON output
+        run: |
+          ./native/macos_bridge --doctor | uv run python - <<'PY'
+          import json
+          import sys
+
+          data = json.load(sys.stdin)
+          required = {
+              "screen_recording_ok",
+              "accessibility_ok",
+              "display_width",
+              "display_height",
+              "scale",
+          }
+          missing = required - set(data)
+          assert not missing, f"Missing doctor keys: {sorted(missing)}"
+          assert isinstance(data["screen_recording_ok"], bool)
+          assert isinstance(data["accessibility_ok"], bool)
+          assert isinstance(data["display_width"], int) and data["display_width"] > 0
+          assert isinstance(data["display_height"], int) and data["display_height"] > 0
+          assert isinstance(data["scale"], (int, float)) and data["scale"] > 0
+          print("Bridge --doctor JSON OK:", json.dumps(data, sort_keys=True))
+          PY
+
+      - name: Run bridge test suite
+        run: uv run pytest tests/test_bridge.py -q
