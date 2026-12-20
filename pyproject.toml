@@ -1,0 +1,75 @@
+[project]
+name = "skydive-lite"
+version = "0.1.0"
+description = "Lean macOS open-weights computer-use agent with an honest speed and cost benchmark"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "Ameya Deshmukh" },
+]
+requires-python = ">=3.12"
+keywords = [
+    "macos",
+    "computer-use",
+    "agent",
+    "open-weights",
+    "fireworks",
+    "benchmark",
+    "accessibility",
+    "screencapturekit",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Benchmark",
+]
+dependencies = [
+    "httpx[http2]>=0.27",
+    "pydantic>=2.7",
+    "pillow>=10.3",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+]
+
+[project.urls]
+Homepage = "https://github.com/ameya-deshmukh/skydive-lite"
+Repository = "https://github.com/ameya-deshmukh/skydive-lite"
+Issues = "https://github.com/ameya-deshmukh/skydive-lite/issues"
+Documentation = "https://github.com/ameya-deshmukh/skydive-lite/blob/main/SPECS.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+skydive-lite = "skydive_lite.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skydive_lite", "bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+markers = [
+    "macos: tests requiring the compiled macOS native bridge or macOS say CLI",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

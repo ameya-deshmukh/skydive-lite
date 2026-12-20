@@ -1,0 +1,651 @@
+// skydive-lite native macOS bridge (single file, zero third-party packages).
+// NDJSON over a Unix domain socket: capture + AX snapshot + action executor + Esc-Esc halt.
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+
+let MAX_W = 1280, MAX_H = 800
+let INTERACTIVE: Set<String> = [
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXSecureTextField",
+    "AXSearchField", "AXTextArea", "AXPopUpButton", "AXComboBox", "AXMenuButton",
+    "AXSlider", "AXTab", "AXLink", "AXMenuItem", "AXDisclosureTriangle", "AXIncrementor",
+    "AXColorWell",
+]
+let LABEL_ROLES: Set<String> = ["AXStaticText", "AXHeading", "AXImage"]
+
+func nowNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_REALTIME) }
+
+struct DisplayInfo {
+    let origin: CGPoint; let widthPts: CGFloat; let heightPts: CGFloat
+    let widthPx: Int; let heightPx: Int; let scale: Double
+}
+
+func mainDisplayInfo() -> DisplayInfo {
+    let id = CGMainDisplayID()
+    let b = CGDisplayBounds(id), pxW = CGDisplayPixelsWide(id), pxH = CGDisplayPixelsHigh(id)
+    return DisplayInfo(origin: b.origin, widthPts: max(b.width, 1), heightPts: max(b.height, 1),
+                       widthPx: pxW, heightPx: pxH,
+                       scale: b.width > 0 ? Double(pxW) / Double(b.width) : 1.0)
+}
+
+func targetSize(_ di: DisplayInfo) -> (Int, Int) {
+    let k = min(1.0, min(Double(MAX_W) / Double(max(di.widthPx, 1)),
+                         Double(MAX_H) / Double(max(di.heightPx, 1))))
+    return (max(1, Int((Double(di.widthPx) * k).rounded())),
+            max(1, Int((Double(di.heightPx) * k).rounded())))
+}
+
+final class State {
+    let lock = NSLock()
+    var clientFd: Int32?; var halted = false; var lastEscNs: UInt64 = 0; var seq = 0
+    var prevPixels: [UInt8]?; var prevW = 0, prevH = 0, prevBpr = 0
+    var axMap: [Int: (AXUIElement, CGRect)] = [:]
+}
+let state = State()
+
+func sendJSON(_ obj: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    var line = data; line.append(0x0A)
+    state.lock.lock(); defer { state.lock.unlock() }
+    guard let fd = state.clientFd else { return }
+    line.withUnsafeBytes { raw in
+        var off = 0
+        while off < raw.count {
+            let n = Darwin.write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+            if n <= 0 { break }
+            off += n
+        }
+    }
+}
+func sendError(_ code: String, _ detail: String) {
+    sendJSON(["type": "error", "code": code, "detail": detail, "ts_ns": nowNs()])
+}
+
+// MARK: - AX snapshot
+
+func axString(_ el: AXUIElement, _ attr: String) -> String? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let val = v
+    else { return nil }
+    if let s = val as? String { return s }
+    if let n = val as? NSNumber { return n.stringValue }
+    return nil
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    var pv: CFTypeRef?; var sv: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pv) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sv) == .success,
+          let p = pv, let s = sv,
+          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
+    else { return nil }
+    var pt = CGPoint.zero; var sz = CGSize.zero
+    AXValueGetValue(p as! AXValue, .cgPoint, &pt)
+    AXValueGetValue(s as! AXValue, .cgSize, &sz)
+    return CGRect(origin: pt, size: sz)
+}
+
+func axChildren(_ el: AXUIElement) -> [AXUIElement]? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &v) == .success
+    else { return nil }
+    return v as? [AXUIElement]
+}
+
+struct AXSnapshot {
+    var elements: [[String: Any]] = []; var secureRects: [CGRect] = []
+    var modal = false; var app = ""; var bundle = ""
+    var map: [Int: (AXUIElement, CGRect)] = [:]
+}
+
+func axSnapshot() -> AXSnapshot {
+    var snap = AXSnapshot()
+    let di = mainDisplayInfo()
+    let front = NSWorkspace.shared.frontmostApplication
+    snap.app = front?.localizedName ?? ""
+    snap.bundle = front?.bundleIdentifier ?? ""
+    guard let pid = front?.processIdentifier else { return snap }
+    let appEl = AXUIElementCreateApplication(pid)
+    var ref: CFTypeRef?; var window: AXUIElement?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+       let w = ref { window = (w as! AXUIElement) }
+    if window == nil {
+        var refs: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &refs) == .success,
+           let arr = refs as? [AXUIElement], let first = arr.first { window = first }
+    }
+    if let win = window {
+        var mref: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, "AXModal" as CFString, &mref) == .success,
+           let b = mref as? Bool, b { snap.modal = true }
+    }
+    let root = window ?? appEl
+    var nextId = 1; var visited = 0
+    func norm(_ x: CGFloat, _ base: CGFloat, _ span: CGFloat) -> Int {
+        max(0, min(1000, Int(((x - base) / span * 1000).rounded())))
+    }
+    func visit(_ el: AXUIElement, _ depth: Int) {
+        if depth > 6 || snap.elements.count >= 120 || visited > 600 { return }
+        visited += 1
+        let role = axString(el, kAXRoleAttribute as String) ?? ""
+        if role == "AXSheet" || role == "AXDialog" { snap.modal = true }
+        let frame = axFrame(el)
+        if role == "AXSecureTextField", let f = frame { snap.secureRects.append(f) }
+        if INTERACTIVE.contains(role) || LABEL_ROLES.contains(role) {
+            let id = nextId; nextId += 1
+            var title = ""
+            if role == "AXSecureTextField" {
+                // Never read or transmit the secure field's value.
+                title = axString(el, kAXPlaceholderValueAttribute as String) ?? "Secure Field"
+            } else if LABEL_ROLES.contains(role) {
+                title = axString(el, kAXValueAttribute as String)
+                    ?? axString(el, kAXTitleAttribute as String) ?? ""
+            } else {
+                title = axString(el, kAXTitleAttribute as String)
+                    ?? axString(el, kAXDescriptionAttribute as String)
+                    ?? axString(el, kAXPlaceholderValueAttribute as String) ?? ""
+            }
+            var entry: [String: Any] = ["id": id, "role": role, "title": title]
+            if let f = frame {
+                entry["box"] = [
+                    norm(f.minX, di.origin.x, di.widthPts), norm(f.minY, di.origin.y, di.heightPts),
+                    norm(f.maxX, di.origin.x, di.widthPts), norm(f.maxY, di.origin.y, di.heightPts),
+                ]
+                snap.map[id] = (el, f)
+            }
+            snap.elements.append(entry)
+        }
+        if depth < 6, let kids = axChildren(el) {
+            for k in kids {
+                if snap.elements.count >= 120 { break }
+                visit(k, depth + 1)
+            }
+        }
+    }
+    visit(root, 0)
+    return snap
+}
+
+// MARK: - Capture + frame encoding
+
+func encodeJPEG(_ image: CGImage) -> Data? {
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+        data, "public.jpeg" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(
+        dest, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return data as Data
+}
+
+func frameChanged(_ cur: UnsafePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int) -> Bool {
+    state.lock.lock()
+    let prev = state.prevPixels, pw = state.prevW, ph = state.prevH, pbpr = state.prevBpr
+    state.lock.unlock()
+    if prev == nil || pw != w || ph != h || pbpr != bpr {
+        let copy = Array(UnsafeBufferPointer(start: cur, count: bpr * h))
+        state.lock.lock()
+        state.prevPixels = copy; state.prevW = w; state.prevH = h; state.prevBpr = bpr
+        state.lock.unlock()
+        return true
+    }
+    var changedTiles = 0, totalTiles = 0
+    prev!.withUnsafeBufferPointer { p in
+        let tilesX = (w + 15) / 16, tilesY = (h + 15) / 16
+        for ty in 0..<tilesY {
+            for tx in 0..<tilesX {
+                totalTiles += 1
+                var sum = 0, count = 0, y = ty * 16
+                while y < min((ty + 1) * 16, h) {
+                    var x = tx * 16; let row = y * bpr
+                    while x < min((tx + 1) * 16, w) {
+                        let o = row + x * 4
+                        sum += abs(Int(cur[o]) - Int(p[o])) + abs(Int(cur[o + 1]) - Int(p[o + 1]))
+                            + abs(Int(cur[o + 2]) - Int(p[o + 2]))
+                        count += 3; x += 2
+                    }
+                    y += 2
+                }
+                if Double(sum) / Double(max(count, 1) * 255) > 0.015 { changedTiles += 1 }
+            }
+        }
+    }
+    let changed = Double(changedTiles) / Double(max(totalTiles, 1)) > 0.015
+    if changed {
+        let copy = Array(UnsafeBufferPointer(start: cur, count: bpr * h))
+        state.lock.lock(); state.prevPixels = copy; state.lock.unlock()
+    }
+    return changed
+}
+
+func emitFrame(_ bytes: UnsafeMutablePointer<UInt8>, _ w: Int, _ h: Int, _ bpr: Int,
+               _ ptsNs: UInt64) {
+    let snap = axSnapshot(), di = mainDisplayInfo()
+    var redacted = 0
+    for r in snap.secureRects {
+        let x1 = max(0, Int(((r.minX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.down)))
+        let y1 = max(0, Int(((r.minY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.down)))
+        let x2 = min(w, Int(((r.maxX - di.origin.x) * CGFloat(w) / di.widthPts).rounded(.up)))
+        let y2 = min(h, Int(((r.maxY - di.origin.y) * CGFloat(h) / di.heightPts).rounded(.up)))
+        guard x2 > x1, y2 > y1 else { continue }
+        redacted += 1
+        for y in y1..<y2 {
+            let row = y * bpr
+            for x in x1..<x2 {
+                let o = row + x * 4
+                bytes[o] = 0; bytes[o + 1] = 0; bytes[o + 2] = 0; bytes[o + 3] = 255
+            }
+        }
+    }
+    guard let ctx = CGContext(
+        data: UnsafeMutableRawPointer(bytes), width: w, height: h, bitsPerComponent: 8,
+        bytesPerRow: bpr, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+            | CGBitmapInfo.byteOrder32Little.rawValue),
+        let image = ctx.makeImage(), let jpeg = encodeJPEG(image)
+    else { sendError("encode_failed", "could not encode frame"); return }
+    state.lock.lock()
+    state.seq += 1; let seq = state.seq; state.axMap = snap.map
+    state.lock.unlock()
+    sendJSON([
+        "type": "frame", "seq": seq, "pts_ns": ptsNs, "width": w, "height": h,
+        "scale": di.scale, "app": snap.app, "bundle_id": snap.bundle,
+        "modal_open": snap.modal, "redacted_count": redacted,
+        "jpeg_b64": jpeg.base64EncodedString(), "ax": snap.elements,
+    ])
+}
+
+func runAsync<T>(_ body: @escaping () async throws -> T) -> Result<T, Error> {
+    let sem = DispatchSemaphore(value: 0)
+    var result: Result<T, Error>!
+    Task {
+        do { result = .success(try await body()) } catch { result = .failure(error) }
+        sem.signal()
+    }
+    sem.wait()
+    return result
+}
+
+final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+    var stream: SCStream?; var filter: SCContentFilter?; var config: SCStreamConfiguration?
+    let queue = DispatchQueue(label: "skydive.capture")
+
+    func start() {
+        let di = mainDisplayInfo(), (tw, th) = targetSize(di)
+        switch runAsync({ try await SCShareableContent.excludingDesktopWindows(
+            false, onScreenWindowsOnly: true) }) {
+        case .failure(let e): sendError("capture_init_failed", "\(e)"); return
+        case .success(let content):
+            guard let display = content.displays.first(where: {
+                $0.displayID == CGMainDisplayID()
+            }) ?? content.displays.first else {
+                sendError("capture_init_failed", "no display available"); return
+            }
+            let f = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.width = tw; cfg.height = th
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.showsCursor = true
+            filter = f; config = cfg
+            let s = SCStream(filter: f, configuration: cfg, delegate: self)
+            do {
+                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                _ = try runAsync { try await s.startCapture() }.get()
+                stream = s
+            } catch { sendError("capture_start_failed", "\(error)") }
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        guard frameChanged(bytes, w, h, bpr) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsNs = pts.isValid ? UInt64(CMTimeGetSeconds(pts) * 1e9) : nowNs()
+        emitFrame(bytes, w, h, bpr, ptsNs)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        sendError("capture_stopped", "\(error)")
+    }
+}
+var captureRef: Capture?
+
+// MARK: - Commands
+
+func doctorDict() -> [String: Any] {
+    let di = mainDisplayInfo()
+    return ["screen_recording_ok": CGPreflightScreenCaptureAccess(),
+            "accessibility_ok": AXIsProcessTrusted(),
+            "display_width": Int(di.widthPts), "display_height": Int(di.heightPts),
+            "scale": di.scale]
+}
+
+func handleSnapshot() {
+    guard CGPreflightScreenCaptureAccess() else {
+        sendError("screen_recording_denied", "Screen Recording permission not granted"); return
+    }
+    guard let cap = captureRef, let filter = cap.filter, let cfg = cap.config else {
+        sendError("capture_not_ready", "capture stream not initialized"); return
+    }
+    switch runAsync({ try await SCScreenshotManager.captureImage(
+        contentFilter: filter, configuration: cfg) }) {
+    case .failure(let e): sendError("snapshot_failed", "\(e)")
+    case .success(let img):
+        let w = cfg.width, h = cfg.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        buf.withUnsafeMutableBufferPointer { bp in
+            guard let base = bp.baseAddress else { return }
+            if let ctx = CGContext(
+                data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue) {
+                ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            emitFrame(base, w, h, w * 4, nowNs())
+        }
+    }
+}
+
+let keyCodes: [String: CGKeyCode] = [
+    "return": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53,
+    "up": 126, "down": 125, "left": 123, "right": 124,
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+    "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+    "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
+    "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47,
+    "`": 50,
+]
+
+func screenPoint(_ nx: Double, _ ny: Double) -> CGPoint {
+    let di = mainDisplayInfo()
+    return CGPoint(x: di.origin.x + CGFloat(nx / 1000.0) * di.widthPts,
+                   y: di.origin.y + CGFloat(ny / 1000.0) * di.heightPts)
+}
+
+func postClick(_ pt: CGPoint, clicks: Int) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    for i in 1...max(clicks, 1) {
+        for isDown in [true, false] {
+            let type: CGEventType = isDown ? .leftMouseDown : .leftMouseUp
+            if let ev = CGEvent(mouseEventSource: src, mouseType: type,
+                                mouseCursorPosition: pt, mouseButton: .left) {
+                ev.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+}
+
+func postKey(_ key: String, flags: CGEventFlags) -> Bool {
+    guard let code = keyCodes[key.lowercased()] else { return false }
+    let src = CGEventSource(stateID: .hidSystemState)
+    for down in [true, false] {
+        if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) {
+            ev.flags = flags; ev.post(tap: .cghidEventTap)
+        }
+    }
+    return true
+}
+
+func postText(_ text: String) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    for ch in text {
+        let units = Array(String(ch).utf16)
+        for down in [true, false] {
+            if let ev = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) {
+                ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+}
+
+func executeAction(_ op: String, _ action: [String: Any]) -> String? {
+    switch op {
+    case "CLICK_AX", "DBLCLICK_AX":
+        guard let id = action["id"] as? Int else { return "missing id" }
+        state.lock.lock(); let entry = state.axMap[id]; state.lock.unlock()
+        guard let (_, rect) = entry else { return "unknown_ax_id:\(id)" }
+        postClick(CGPoint(x: rect.midX, y: rect.midY), clicks: op == "DBLCLICK_AX" ? 2 : 1)
+        return nil
+    case "CLICK_XY":
+        guard let x = action["x"] as? Int, let y = action["y"] as? Int else { return "missing x/y" }
+        postClick(screenPoint(Double(x), Double(y)), clicks: 1)
+        return nil
+    case "TYPE":
+        guard let text = action["text"] as? String else { return "missing text" }
+        postText(text); return nil
+    case "PRESS":
+        guard let key = action["key"] as? String else { return "missing key" }
+        return postKey(key, flags: []) ? nil : "unknown_key:\(key)"
+    case "HOTKEY":
+        guard let combo = action["key"] as? String else { return "missing key" }
+        let parts = combo.lowercased().split(separator: "+").map(String.init)
+        guard let last = parts.last, parts.count >= 2 else { return "invalid_hotkey" }
+        var flags: CGEventFlags = []
+        for m in parts.dropLast() {
+            switch m {
+            case "cmd": flags.insert(.maskCommand)
+            case "ctrl": flags.insert(.maskControl)
+            case "alt": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            default: return "unknown_modifier:\(m)"
+            }
+        }
+        return postKey(last, flags: flags) ? nil : "unknown_key:\(last)"
+    case "SCROLL":
+        guard let x = action["x"] as? Int, let y = action["y"] as? Int,
+              let delta = action["delta"] as? Int else { return "missing scroll fields" }
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
+                              mouseCursorPosition: screenPoint(Double(x), Double(y)),
+                              mouseButton: .left) { move.post(tap: .cghidEventTap) }
+        if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1,
+                            wheel1: Int32(delta), wheel2: 0, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+        return nil
+    case "FOCUS":
+        guard let text = action["text"] as? String else { return "missing text" }
+        state.lock.lock(); let map = state.axMap; state.lock.unlock()
+        for (_, (el, _)) in map {
+            let title = axString(el, kAXTitleAttribute as String) ?? ""
+            if title.caseInsensitiveCompare(text) == .orderedSame
+                || title.lowercased().contains(text.lowercased()) {
+                AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                return nil
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            if let name = app.localizedName, name.caseInsensitiveCompare(text) == .orderedSame {
+                app.activate(options: []); return nil
+            }
+        }
+        return "focus_target_not_found"
+    case "WAIT":
+        guard let ms = action["ms"] as? Int else { return "missing ms" }
+        usleep(useconds_t(max(0, min(ms, 5000)) * 1000)); return nil
+    case "ASK", "DONE":
+        return nil
+    default:
+        return "unknown_op:\(op)"
+    }
+}
+
+func handleExec(_ msg: [String: Any]) {
+    let cmdId = msg["cmd_id"] as? String ?? ""
+    let dryRun = (msg["dry_run"] as? Bool) ?? true
+    let allowApps = msg["allow_apps"] as? [String] ?? []
+    func ack(_ ok: Bool, _ detail: String) {
+        sendJSON(["type": "ack", "cmd_id": cmdId, "dry_run": dryRun, "ok": ok,
+                  "detail": detail, "ts_ns": nowNs()])
+    }
+    guard let action = msg["action"] as? [String: Any], let op = action["op"] as? String
+    else { ack(false, "missing_action"); return }
+    state.lock.lock(); let halted = state.halted; state.lock.unlock()
+    if halted { ack(false, "halted"); return }
+    if !dryRun && !allowApps.isEmpty {
+        let app = NSWorkspace.shared.frontmostApplication
+        let name = app?.localizedName ?? "", bid = app?.bundleIdentifier ?? ""
+        if !allowApps.contains(name) && !allowApps.contains(bid) {
+            ack(false, "app_not_allowed:\(name)"); return
+        }
+    }
+    if dryRun {
+        // Dry-run invariant: NEVER post OS events. Log the synthetic event only.
+        FileHandle.standardError.write(
+            "[dry-run] exec \(op) \(action)\n".data(using: .utf8)!)
+        ack(true, "dry_run"); return
+    }
+    if let err = executeAction(op, action) { ack(false, err) } else { ack(true, "ok") }
+}
+
+func handleMessage(_ msg: [String: Any]) {
+    switch msg["type"] as? String ?? "" {
+    case "doctor":
+        var d = doctorDict()
+        d["type"] = "doctor"
+        if let cid = msg["cmd_id"] { d["cmd_id"] = cid }
+        d["dry_run"] = true; d["ts_ns"] = nowNs()
+        sendJSON(d)
+    case "snapshot": handleSnapshot()
+    case "exec": handleExec(msg)
+    default: sendError("unknown_type", "\(msg["type"] ?? "")")
+    }
+}
+
+// MARK: - Esc-Esc halt
+
+func triggerHalt() {
+    // Release every held modifier immediately.
+    let src = CGEventSource(stateID: .hidSystemState)
+    for code: CGKeyCode in [55, 54, 56, 60, 58, 61, 59, 62] {
+        if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+    state.lock.lock()
+    let wasHalted = state.halted
+    state.halted = true; state.lastEscNs = 0
+    state.lock.unlock()
+    if !wasHalted { sendJSON(["type": "halt", "reason": "esc_esc", "ts_ns": nowNs()]) }
+}
+
+func handleEscape() {
+    let now = nowNs()
+    state.lock.lock(); let prev = state.lastEscNs; state.lastEscNs = now; state.lock.unlock()
+    if prev != 0 && now >= prev && now - prev <= 600_000_000 { triggerHalt() }
+}
+
+func startEscTap() {
+    let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+    let callback: CGEventTapCallBack = { _, type, event, _ in
+        if type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53 {
+            handleEscape()
+        }
+        return Unmanaged.passUnretained(event)
+    }
+    guard let tap = CGEvent.tapCreate(
+        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+        eventsOfInterest: mask, callback: callback, userInfo: nil) else {
+        FileHandle.standardError.write(
+            "[bridge] esc-esc event tap unavailable (accessibility permission?)\n"
+                .data(using: .utf8)!)
+        return
+    }
+    guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return }
+    Thread {
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        CFRunLoopRun()
+    }.start()
+}
+
+// MARK: - Socket server
+
+func startServer(_ path: String) {
+    unlink(path)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { exit(3) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8CString)
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: 104) { dst in
+            for i in 0..<min(pathBytes.count, 104) { dst[i] = pathBytes[i] }
+        }
+    }
+    let rc = withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard rc == 0, listen(fd, 4) == 0 else { exit(4) }
+    Thread {
+        while true {
+            let cfd = accept(fd, nil, nil)
+            if cfd < 0 { continue }
+            state.lock.lock(); state.clientFd = cfd; state.lock.unlock()
+            var buf = [UInt8](repeating: 0, count: 65536)
+            var pending = Data()
+            while true {
+                let n = read(cfd, &buf, buf.count)
+                if n <= 0 { break }
+                pending.append(contentsOf: buf[0..<n])
+                while let idx = pending.firstIndex(of: 0x0A) {
+                    let lineData = pending.subdata(in: pending.startIndex..<idx)
+                    pending.removeFirst(idx - pending.startIndex + 1)
+                    if let obj = try? JSONSerialization.jsonObject(with: lineData)
+                        as? [String: Any] { handleMessage(obj) }
+                }
+            }
+            state.lock.lock(); if state.clientFd == cfd { state.clientFd = nil }; state.lock.unlock()
+            close(cfd)
+        }
+    }.start()
+}
+
+func printDoctorAndExit() {
+    if let data = try? JSONSerialization.data(withJSONObject: doctorDict(),
+                                              options: [.sortedKeys]),
+       let s = String(data: data, encoding: .utf8) { print(s) }
+    exit(0)
+}
+
+// MARK: - Main
+
+signal(SIGPIPE, SIG_IGN)
+let args = CommandLine.arguments
+if args.contains("--doctor") { printDoctorAndExit() }
+guard let socketIdx = args.firstIndex(of: "--socket"), socketIdx + 1 < args.count else {
+    FileHandle.standardError.write(
+        "usage: macos_bridge --doctor | --socket <path>\n".data(using: .utf8)!)
+    exit(2)
+}
+startServer(args[socketIdx + 1])
+startEscTap()
+if CGPreflightScreenCaptureAccess() {
+    let cap = Capture(); captureRef = cap; cap.start()
+} else {
+    FileHandle.standardError.write(
+        "[bridge] screen recording permission not granted; capture disabled\n"
+            .data(using: .utf8)!)
+}
+RunLoop.main.run()

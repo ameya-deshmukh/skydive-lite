@@ -1,0 +1,457 @@
+"""Epoch state machine: mid-gen dispatch, reactive interruption, Esc-Esc halt."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .config import estimate_cost_usd
+from .fanout import choose_k, open_fanout
+from .fastpath import match_fastpath
+from .planner import Planner, PlannerError, PlannerStream, PreparedTurn, spec_for_model
+from .protocol import Action
+from .safety import VERDICT_CONFIRM, SafetyContext, SafetyGate, context_summary
+from .telemetry import TelemetryLogger
+
+MAX_ACTIONS_PER_EPOCH = 8
+EPOCH_TIMEOUT_S = 15.0
+
+
+@dataclass
+class RunResult:
+    """Outcome and telemetry summary for a single orchestrator task run."""
+
+    status: str = "error"
+    actions_executed: list[Action] = field(default_factory=list)
+    epochs: int = 0
+    final_text: str | None = None
+    error: str | None = None
+    halted_reason: str | None = None
+    records: list[dict[str, Any]] = field(default_factory=list)
+    metrics: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"status": self.status, "epochs": self.epochs, "final_text": self.final_text,
+                "error": self.error, "halted_reason": self.halted_reason,
+                "actions_executed": [a.to_dict() for a in self.actions_executed],
+                "records": self.records, "metrics": self.metrics}
+
+
+def _vision_cost(vm: dict[str, Any] | None) -> float:
+    if not vm:
+        return 0.0
+    spec = spec_for_model(str(vm.get("model_served") or vm.get("model_requested") or ""))
+    if spec is None:
+        return 0.0
+    return estimate_cost_usd(
+        spec, int(vm.get("prompt_tokens") or 0), int(vm.get("cached_tokens") or 0),
+        int(vm.get("completion_tokens") or 0))
+
+
+class Orchestrator:
+    """Runs one task against a bridge using streamed planner actions and safety gating."""
+
+    def __init__(
+        self, *, planner: Planner, bridge: Any, safety: SafetyGate | None = None,
+        telemetry: TelemetryLogger | None = None, dry_run: bool = True,
+        allow_apps: list[str] | None = None, max_epochs: int = 8,
+        epoch_timeout: float = EPOCH_TIMEOUT_S, fanout: str = "auto",
+        max_actions_per_epoch: int = MAX_ACTIONS_PER_EPOCH, task_id: str = "task",
+        config: str = "default", trial: int = 0,
+    ) -> None:
+        self.planner, self.bridge = planner, bridge
+        self.dry_run = bool(dry_run)  # callers pass False ONLY for explicit --live
+        self.fanout = str(fanout)  # "auto" | "1" | "3" (override for ablation)
+        self.allow_apps, self.max_epochs = allow_apps, max_epochs
+        self.epoch_timeout, self.max_actions_per_epoch = epoch_timeout, max_actions_per_epoch
+        self.telemetry = telemetry or TelemetryLogger(
+            task_id=task_id, config=config, trial=trial, dry_run=self.dry_run
+        )
+        self.safety = safety or SafetyGate(
+            verifier=self._verify, dry_run=self.dry_run, allow_live=not self.dry_run
+        )
+        self._run_records: list[dict[str, Any]] = []
+        self.gen_id: int = 0
+        self._cancelled: bool = False
+        self._cancel_reason: str | None = None
+        self._cancel_event: asyncio.Event | None = None
+
+    def cancel(self, reason: str = "cancelled") -> None:
+        """Idempotently cancel the active epoch/run."""
+        self._cancelled = True
+        if self._cancel_reason is None:
+            self._cancel_reason = reason
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+
+    async def _verify(self, action: Action, ctx: SafetyContext) -> str:
+        return await self.planner.verify_action(action.to_line(), context_summary(ctx))
+
+    async def _snapshot(self) -> dict[str, Any]:
+        try:
+            frame = await self.bridge.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            err = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+            return {"type": "error", "error": err}
+        return frame if isinstance(frame, dict) else {"type": "error", "error": "bad_frame"}
+
+    @staticmethod
+    def _drain_halt(queue: asyncio.Queue[dict[str, Any]] | None) -> dict[str, Any] | None:
+        while queue is not None and not queue.empty():
+            ev = queue.get_nowait()
+            if ev.get("type") == "halt":
+                return ev
+        return None
+
+    async def _watch_interrupt(
+        self, queue: asyncio.Queue[dict[str, Any]], base_frame: dict[str, Any]
+    ) -> dict[str, Any]:
+        base_modal = bool(base_frame.get("modal_open", False))
+        base_app = (base_frame.get("app"), base_frame.get("bundle_id"))
+        base_seq = base_frame.get("seq")
+        while True:
+            ev = await queue.get()
+            if ev.get("type") == "halt":
+                return ev
+            if ev.get("type") == "frame":
+                ev_seq = ev.get("seq")
+                if isinstance(base_seq, int) and isinstance(ev_seq, int) and ev_seq < base_seq:
+                    continue
+                if (bool(ev.get("modal_open", False)) != base_modal
+                        or (ev.get("app"), ev.get("bundle_id")) != base_app):
+                    return ev
+
+    def _record(
+        self, action: Action | None, t0_trigger_ns: int, t2_obs_ms: float,
+        frame: dict[str, Any], *, fanout_k: int = 1, fanout_mode: str | None = None,
+    ) -> dict[str, Any]:
+        rec = {"t0_trigger_ns": t0_trigger_ns, "t2_obs_ms": round(t2_obs_ms, 2),
+               "tier": 0, "fanout_k": fanout_k, "grammar_mode": self.planner.wire_mode,
+               "gen_id": self.gen_id, "frame_seq": frame.get("seq"),
+               "action": action.to_line() if action is not None else None,
+               "op": action.op if action is not None else None}
+        if fanout_mode is not None:
+            rec["fanout_mode"] = fanout_mode
+        return rec
+
+    def _flush(self, records: list[dict[str, Any]]) -> None:
+        for rec in records:
+            self._run_records.append(self.telemetry.log(rec))
+
+    def _attach_metrics(
+        self, records: list[dict[str, Any]], stream: PlannerStream | Any,
+        prepared: PreparedTurn | None, extra: dict[str, Any] | None = None,
+    ) -> None:
+        m = stream.metrics
+        vision_cost = _vision_cost(prepared.vision_metrics if prepared else None)
+        usage: dict[str, Any] = {
+            "model_requested": m.model_requested,
+            "model_served": m.model_served or m.model_requested,
+            "t3_net_ms": None if m.t3_net_ms is None else round(m.t3_net_ms, 2),
+            "t4_ttft_ms": None if m.t4_ttft_ms is None else round(m.t4_ttft_ms, 2),
+            "prompt_tokens": m.prompt_tokens, "cached_tokens": m.cached_tokens,
+            "completion_tokens": m.completion_tokens, "malformed_count": m.malformed_count,
+            "cost_usd": round(m.cost_usd() + vision_cost, 8),
+            "vision_cost_usd": round(vision_cost, 8), "error": m.error}
+        if extra:
+            usage.update(extra)
+        if records:
+            records[-1].update(usage)
+            return
+        self._flush([{"tier": 0, "gen_id": self.gen_id,
+                      "grammar_mode": self.planner.wire_mode, **usage}])
+
+    async def _dispatch(
+        self, action: Action, frame: dict[str, Any], t0_trigger_ns: int, t2_obs_ms: float,
+        *, gen_id: int | None = None, fanout_k: int = 1, fanout_mode: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self._cancelled or (gen_id is not None and gen_id != self.gen_id):
+            rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
+                               fanout_k=fanout_k, fanout_mode=fanout_mode)
+            rec.update({"t5_action_ms": 0.0, "dry_run": self.dry_run, "ack_ok": False})
+            return rec, {"type": "ack", "ok": False, "detail": "stale_epoch"}
+        t_act = time.perf_counter()
+        ack = await self.bridge.exec_action(
+            action.to_dict(), allow_apps=self.allow_apps, dry_run=self.dry_run
+        )
+        rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
+                           fanout_k=fanout_k, fanout_mode=fanout_mode)
+        rec["t5_action_ms"] = round((time.perf_counter() - t_act) * 1000.0, 2)
+        rec["dry_run"] = bool(ack.get("dry_run", self.dry_run))
+        rec["ack_ok"] = bool(ack.get("ok", True))
+        return rec, ack
+
+    async def run(self, task: str, *, max_epochs: int | None = None) -> RunResult:
+        self._run_records = []
+        self._cancelled, self._cancel_reason = False, None
+        self._cancel_event = asyncio.Event()
+        result = RunResult(records=self._run_records)
+        t0_trigger_ns = time.time_ns()
+        epoch_limit = self.max_epochs if max_epochs is None else max_epochs
+
+        fp = match_fastpath(task)
+        if fp is not None:
+            self.gen_id += 1
+            if fp.control == "stop":
+                result.status, result.halted_reason = "halted", "fastpath_stop"
+                return result
+            for action in fp.actions:
+                decision = await self.safety.check(action, SafetyContext(dry_run=self.dry_run))
+                if not decision.allowed:
+                    result.status = ("confirm_required" if decision.verdict == VERDICT_CONFIRM
+                                     else "blocked")
+                    result.error = decision.reason
+                    rec = self._record(action, t0_trigger_ns, 0.0, {})
+                    rec.update({"grammar_mode": "fastpath", "fastpath_ms": fp.latency_ms,
+                                "tier": decision.tier, "safety_verdict": decision.verdict,
+                                "safety_reason": decision.reason, "error": decision.reason})
+                    self._flush([rec])
+                    return result
+                rec, ack = await self._dispatch(
+                    action, {}, t0_trigger_ns, 0.0, gen_id=self.gen_id
+                )
+                rec.update({"grammar_mode": "fastpath", "fastpath_ms": round(fp.latency_ms, 3)})
+                self._flush([rec])
+                result.actions_executed.append(action)
+                if not ack.get("ok", True):
+                    result.status = "halted" if ack.get("detail") == "halted" else "error"
+                    result.error = str(ack.get("detail", "ack_failed"))
+                    return result
+            result.status, result.final_text, result.epochs = "done", "fastpath", 1
+            return result
+
+        sub_q = self.bridge.subscribe() if hasattr(self.bridge, "subscribe") else None
+        history: list[str] = []
+        pending_frame: dict[str, Any] | None = None
+        try:
+            while result.epochs < epoch_limit:
+                if self._cancelled:
+                    result.status, result.halted_reason = (
+                        "halted", self._cancel_reason or "cancelled"
+                    )
+                    return result
+                halt = self._drain_halt(sub_q)
+                if halt is not None:
+                    result.status = "halted"
+                    result.halted_reason = str(halt.get("reason", "esc_esc"))
+                    return result
+                result.epochs += 1
+                self.gen_id += 1
+                epoch_gen_id = self.gen_id
+                t_obs = time.perf_counter()
+                if pending_frame is not None:
+                    frame, pending_frame = pending_frame, None
+                else:
+                    frame = await self._snapshot()
+                t2_obs_ms = (time.perf_counter() - t_obs) * 1000.0
+                if frame.get("type") == "error":
+                    result.status = "error"
+                    err = frame.get("error")
+                    if not err:
+                        code, detail = frame.get("code"), frame.get("detail")
+                        err = (
+                            f"{code}: {detail}"
+                            if (code and detail)
+                            else (detail or code or "unknown")
+                        )
+                    result.error = f"snapshot_error: {err}"
+                    return result
+                ctx = SafetyContext.from_frame(frame, dry_run=self.dry_run)
+                try:
+                    prepared = await self.planner.prepare(
+                        task, frame=frame, ax=frame.get("ax", []), history=history
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    err = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+                    result.status, result.error = "error", f"planner_prepare_error: {err}"
+                    return result
+                stream: PlannerStream | Any = None
+                k = choose_k(task, frame, frame.get("ax", []), override=self.fanout)
+                fanout_info: dict[str, Any] | None = None
+                fk, fm = 1, None
+                watch_task: asyncio.Task[dict[str, Any]] | None = None
+                if sub_q is not None:
+                    watch_task = asyncio.create_task(self._watch_interrupt(sub_q, frame))
+                cancel_task: asyncio.Task[bool] = asyncio.create_task(self._cancel_event.wait())
+                fan_task: asyncio.Task[Any] | None = None
+                next_task: asyncio.Task[Action] | None = None
+                epoch_records: list[dict[str, Any]] = []
+                epoch_actions = 0
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self.epoch_timeout
+                outcome, error = "stream_end", None
+
+                def _check_abort(
+                    w_task: asyncio.Task[dict[str, Any]] | None = watch_task,
+                    c_task: asyncio.Task[bool] = cancel_task,
+                ) -> tuple[str | None, dict[str, Any] | None]:
+                    if self._cancelled or c_task.done():
+                        result.halted_reason = self._cancel_reason or "cancelled"
+                        return "halted", None
+                    if w_task is not None and w_task.done():
+                        ev = w_task.result()
+                        if ev.get("type") == "halt":
+                            result.halted_reason = str(ev.get("reason", "esc_esc"))
+                            return "halted", None
+                        return "interrupted", ev
+                    return None, None
+
+                try:
+                    if k == 3:
+                        fan_task = asyncio.create_task(
+                            open_fanout(self.planner, prepared, task=task, ctx=ctx, k=3)
+                        )
+                        f_wait: set[asyncio.Task[Any]] = {fan_task, cancel_task}
+                        if watch_task is not None:
+                            f_wait.add(watch_task)
+                        f_done, _ = await asyncio.wait(
+                            f_wait, timeout=max(0.0, deadline - loop.time()),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not f_done:
+                            outcome, error = "timeout", f"epoch_timeout:{self.epoch_timeout}s"
+                        else:
+                            abort_out, abort_frame = _check_abort()
+                            if abort_out is not None:
+                                outcome, pending_frame = abort_out, abort_frame
+                            else:
+                                try:
+                                    stream = fan_task.result()
+                                except PlannerError as exc:
+                                    outcome, error = "error", str(exc)
+                                else:
+                                    fanout_info = stream.result.info_dict()
+                                    fk = int(fanout_info["fanout_k"])
+                                    fm = str(fanout_info["fanout_mode"])
+                                fan_task = None
+                    else:
+                        stream = self.planner.open_stream(
+                            prepared.messages, model=prepared.model,
+                            wire_mode=prepared.wire_mode,
+                        )
+                    while stream is not None:
+                        next_task = asyncio.create_task(stream.__anext__())
+                        wait_set: set[asyncio.Task[Any]] = {next_task, cancel_task}
+                        if watch_task is not None:
+                            wait_set.add(watch_task)
+                        done, _ = await asyncio.wait(
+                            wait_set, timeout=max(0.0, deadline - loop.time()),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            outcome, error = "timeout", f"epoch_timeout:{self.epoch_timeout}s"
+                            break
+                        abort_out, abort_frame = _check_abort()
+                        if abort_out is not None:
+                            outcome, pending_frame = abort_out, abort_frame
+                            break
+                        try:
+                            action = next_task.result()
+                        except StopAsyncIteration:
+                            next_task = None
+                            break
+                        except PlannerError as exc:
+                            next_task = None
+                            outcome, error = "error", str(exc)
+                            break
+                        next_task = None
+                        if epoch_actions >= self.max_actions_per_epoch:
+                            outcome, error = "error", "max_actions_per_epoch"
+                            break
+                        decision = await self.safety.check(action, ctx)
+                        abort_out, abort_frame = _check_abort()
+                        if abort_out is not None:
+                            outcome, pending_frame = abort_out, abort_frame
+                            break
+                        rec = self._record(action, t0_trigger_ns, t2_obs_ms, frame,
+                                           fanout_k=fk, fanout_mode=fm)
+                        rec.update({"tier": decision.tier, "safety_verdict": decision.verdict,
+                                    "safety_reason": decision.reason})
+                        if not decision.allowed:
+                            rec.update({"t5_action_ms": 0.0, "executed": False})
+                            epoch_records.append(rec)
+                            outcome = ("confirm_required"
+                                       if decision.verdict == VERDICT_CONFIRM else "blocked")
+                            error = decision.reason
+                            break
+                        if action.op == "DONE":
+                            await stream.drain_usage()
+                            rec.update({"t5_action_ms": 0.0, "executed": False})
+                            epoch_records.append(rec)
+                            result.actions_executed.append(action)
+                            result.final_text, outcome = action.text, "done"
+                            break
+                        rec, ack = await self._dispatch(
+                            action, frame, t0_trigger_ns, t2_obs_ms,
+                            gen_id=epoch_gen_id, fanout_k=fk, fanout_mode=fm,
+                        )
+                        rec.update({"tier": decision.tier, "safety_verdict": decision.verdict,
+                                    "safety_reason": decision.reason, "executed": True})
+                        epoch_records.append(rec)
+                        epoch_actions += 1
+                        result.actions_executed.append(action)
+                        history.append(
+                            f"{action.to_line()} -> "
+                            f"{'ok' if ack.get('ok', True) else ack.get('detail', 'err')}"
+                        )
+                        if not ack.get("ok", True):
+                            if ack.get("detail") == "halted":
+                                outcome, result.halted_reason = "halted", "bridge_halted"
+                            else:
+                                outcome, error = "error", str(ack.get("detail", "ack_failed"))
+                            break
+                finally:
+                    tasks = [
+                        t for t in (fan_task, next_task, watch_task, cancel_task)
+                        if t is not None
+                    ]
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    if (fan_task is not None and not fan_task.cancelled()
+                            and fan_task.exception() is None):
+                        stream = stream or fan_task.result()
+                    if stream is not None:
+                        await stream.aclose()
+                        extra = {"fanout_k": fk}
+                        if fm is not None:
+                            extra["fanout_mode"] = fm
+                        if fanout_info is not None and hasattr(stream, "refresh_cost_estimate"):
+                            extra["fanout_cost_estimated"] = stream.refresh_cost_estimate()
+                        if error:
+                            extra["error"] = error
+                        self._attach_metrics(epoch_records, stream, prepared, extra)
+                    elif error:
+                        self._flush([{"tier": 0, "fanout_k": k, "gen_id": self.gen_id,
+                                      "grammar_mode": self.planner.wire_mode, "error": error}])
+                    self._flush(epoch_records)
+
+                if outcome in ("done", "halted"):
+                    result.status = outcome
+                    return result
+                if outcome in ("confirm_required", "blocked", "timeout", "error"):
+                    result.status, result.error = outcome, error
+                    return result
+                if outcome == "interrupted":
+                    continue
+                if epoch_actions == 0:
+                    result.status = "error"
+                    bad = stream.metrics.malformed_count > 0 or stream.metrics.error
+                    result.error = ((stream.metrics.error or "malformed_output")
+                                    if bad else "no_actions_emitted")
+                    return result
+            result.status, result.error = "max_epochs", f"max_epochs:{epoch_limit}"
+            return result
+        finally:
+            if sub_q is not None and hasattr(self.bridge, "unsubscribe"):
+                self.bridge.unsubscribe(sub_q)
+
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        return list(self._run_records)

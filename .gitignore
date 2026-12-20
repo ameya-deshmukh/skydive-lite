@@ -1,0 +1,28 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.venv/
+
+# Native compiled artifacts & runtime files
+native/macos_bridge
+logs/
+*.sock
+*.wav
+
+# Python caches & packaging outputs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
