@@ -8,7 +8,7 @@
 
 # skydive-lite
 
-> *Freefall proved the loop; we prove the speed limit — on open weights, measured.*
+> *Sub-second macOS computer-use — 100% open weights, measured end-to-end.*
 
 **`skydive-lite`** is a lean macOS 14+ (Apple Silicon) computer-use agent built **100% on open-weight models served by Fireworks AI**, paired with a **published, honest reaction-time and `$/task` benchmark** measured across both a deterministic native `FixtureApp` (Suites A & B) and **6 real built-in macOS apps (Suite C)**.
 
@@ -174,15 +174,12 @@ uv run skydive-lite sweep --live --extensive    # full live Apple Silicon macOS 
 
 ---
 
-## Clean-Room Lineage & Credits
+## Acknowledgements & Inspiration
 
-`skydive-lite` was implemented **entirely from its own specification** ([`SPECS.md`](SPECS.md)) in a clean room. No code was copied, vendored, or forked from any of the projects below; they are credited as intellectual lineage and prior art that inspired this benchmark:
+`skydive-lite` was implemented **entirely from its own specification** ([`SPECS.md`](SPECS.md)) in a clean room. No code was copied, vendored, or forked from any of the projects below; they are acknowledged as prior art and inspiration:
 
-- **Skydive** — the parent concept of a fast, Mac-native computer-use agent.
-- **Freefall** — proved the end-to-end computer-use loop; `skydive-lite` builds on that insight to measure the open-weights speed limit.
-- **DeskDive** — desktop computer-use UX lineage.
-- **UI-TARS** — open-weights GUI grounding and computer-use model lineage.
-- **OpenCUA** — open computer-use agent lineage.
+- **Skydive** — parent concept for a fast, Mac-native computer-use agent.
+- **DeskDive**, **Freefall**, **UI-TARS**, and **OpenCUA** — desktop computer-use UX, agent-loop, and open-weights GUI grounding inspiration.
 - **Fireworks AI** — open-weight ultra-fast inference endpoints (DeepSeek V4.1 Flash Ultra-fast/Standard, Kimi K3.1 Pro Ultra-fast, GLM 5.3 Flash, and Fireworks `auto`).
 
 ## License
