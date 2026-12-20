@@ -1,0 +1,2059 @@
+{
+  "generated_at": "2026-12-18T19:52:47.249138+00:00",
+  "endpoint": "https://api.fireworks.ai/inference/v1/chat/completions",
+  "spike_version": 1,
+  "request_defaults": {
+    "reasoning_effort": "none",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "temperature": 0.0,
+    "ttft_definition": "ms from request start to first non-empty delta.content"
+  },
+  "nexus_models": {
+    "available": true,
+    "count": 29,
+    "error": null,
+    "resolved": {
+      "ultrafast_1214": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+      "ultrafast_1017": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      "standard": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+      "kimi": "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+      "glm_vlm": "accounts/fireworks/models/glm-5p3-flash"
+    },
+    "live_pricing": {
+      "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": {
+        "inputPerMillion": 1.2,
+        "cachedInputPerMillion": 0.024,
+        "outputPerMillion": 4.8,
+        "tier": "ultrafast",
+        "label": "Deepseek V4.1 Flash 1017 Ultrafast",
+        "source": "https://docs.fireworks.ai/serverless/pricing",
+        "display": "$1.2 / $4.8"
+      },
+      "accounts/fireworks/models/deepseek-v4p1-flash-1214": {
+        "inputPerMillion": 0.15,
+        "cachedInputPerMillion": 0.003,
+        "outputPerMillion": 0.6,
+        "tier": "standard",
+        "label": "DeepSeek V4.1 Flash 1214",
+        "source": "https://docs.fireworks.ai/serverless/pricing",
+        "display": "$0.15 / $0.6"
+      },
+      "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast": {
+        "inputPerMillion": 5,
+        "cachedInputPerMillion": 0.5,
+        "outputPerMillion": 25,
+        "tier": "ultrafast",
+        "label": "Kimi K3.1 PRO Ultrafast",
+        "source": "https://docs.fireworks.ai/serverless/pricing",
+        "display": "$5 / $25"
+      },
+      "accounts/fireworks/models/glm-5p3-flash": {
+        "inputPerMillion": 0.15,
+        "cachedInputPerMillion": 0.03,
+        "outputPerMillion": 0.5,
+        "tier": "standard",
+        "label": "GLM 5.3 Flash",
+        "source": "https://docs.fireworks.ai/serverless/pricing",
+        "display": "$0.15 / $0.5"
+      }
+    }
+  },
+  "probe1_vision_matrix": {
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 816.86,
+        "p95_ttft_ms": 1677.38,
+        "p50_first_delta_ms": 816.86,
+        "decode_tps_p50": 2534.34,
+        "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1703.81,
+          "first_delta_ms": 1703.81,
+          "reasoning_chars": 0,
+          "total_ms": 1704.87,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1571.65,
+          "first_delta_ms": 1571.65,
+          "reasoning_chars": 0,
+          "total_ms": 1572.5,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 816.86,
+          "first_delta_ms": 816.86,
+          "reasoning_chars": 0,
+          "total_ms": 817.73,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 744.39,
+          "first_delta_ms": 744.39,
+          "reasoning_chars": 0,
+          "total_ms": 745.33,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 790.3,
+          "first_delta_ms": 790.3,
+          "reasoning_chars": 0,
+          "total_ms": 791.19,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 570.09,
+          "first_delta_ms": 570.09,
+          "reasoning_chars": 0,
+          "total_ms": 634.48,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2534.34,
+          "decode_window_ms": 59.98,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 530.61,
+          "first_delta_ms": 530.61,
+          "reasoning_chars": 0,
+          "total_ms": 587.13,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2946.94,
+          "decode_window_ms": 51.58,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 609.79,
+          "first_delta_ms": 609.79,
+          "reasoning_chars": 0,
+          "total_ms": 670.97,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2519.72,
+          "decode_window_ms": 60.32,
+          "model_served": "deepseek-v4p1-flash-1214-ultrafast",
+          "error": null
+        }
+      ]
+    },
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 762.37,
+        "p95_ttft_ms": 1452.18,
+        "p50_first_delta_ms": 762.37,
+        "decode_tps_p50": 2199.79,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 762.37,
+          "first_delta_ms": 762.37,
+          "reasoning_chars": 0,
+          "total_ms": 763.38,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 822.17,
+          "first_delta_ms": 822.17,
+          "reasoning_chars": 0,
+          "total_ms": 823.24,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 679.42,
+          "first_delta_ms": 679.42,
+          "reasoning_chars": 0,
+          "total_ms": 680.57,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 662.39,
+          "first_delta_ms": 662.39,
+          "reasoning_chars": 0,
+          "total_ms": 662.92,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1609.68,
+          "first_delta_ms": 1609.68,
+          "reasoning_chars": 0,
+          "total_ms": 1610.12,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.01,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 567.01,
+          "first_delta_ms": 567.01,
+          "reasoning_chars": 0,
+          "total_ms": 641.99,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2054.96,
+          "decode_window_ms": 73.97,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1255.29,
+          "first_delta_ms": 1255.29,
+          "reasoning_chars": 0,
+          "total_ms": 1330.39,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2199.79,
+          "decode_window_ms": 69.1,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 556.24,
+          "first_delta_ms": 556.24,
+          "reasoning_chars": 0,
+          "total_ms": 613.51,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2690.43,
+          "decode_window_ms": 56.5,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null
+        }
+      ]
+    },
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 1299.19,
+        "p95_ttft_ms": 1763.45,
+        "p50_first_delta_ms": 1299.19,
+        "decode_tps_p50": 464.48,
+        "model_served": "deepseek-v4p1-flash-1214",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1854.66,
+          "first_delta_ms": 1854.66,
+          "reasoning_chars": 0,
+          "total_ms": 1857.82,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 943.67,
+          "first_delta_ms": 943.67,
+          "reasoning_chars": 0,
+          "total_ms": 944.32,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1398.63,
+          "first_delta_ms": 1398.63,
+          "reasoning_chars": 0,
+          "total_ms": 1399.63,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1156.82,
+          "first_delta_ms": 1156.82,
+          "reasoning_chars": 0,
+          "total_ms": 1159.06,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1299.19,
+          "first_delta_ms": 1299.19,
+          "reasoning_chars": 0,
+          "total_ms": 1300.12,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 907.69,
+          "first_delta_ms": 907.69,
+          "reasoning_chars": 0,
+          "total_ms": 1292.25,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 396.15,
+          "decode_window_ms": 383.7,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 824.86,
+          "first_delta_ms": 824.86,
+          "reasoning_chars": 0,
+          "total_ms": 1090.88,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 573.2,
+          "decode_window_ms": 265.18,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 967.61,
+          "first_delta_ms": 967.61,
+          "reasoning_chars": 0,
+          "total_ms": 1295.47,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 464.48,
+          "decode_window_ms": 327.25,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        }
+      ]
+    },
+    "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 740.04,
+        "p95_ttft_ms": 1307.14,
+        "p50_first_delta_ms": 740.04,
+        "decode_tps_p50": 1143.97,
+        "model_served": "kimi-k3p1-pro-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 608.63,
+          "first_delta_ms": 608.63,
+          "reasoning_chars": 0,
+          "total_ms": 609.32,
+          "prompt_tokens": 2191,
+          "cached_tokens": 2190,
+          "completion_tokens": 11,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1427.57,
+          "first_delta_ms": 1427.57,
+          "reasoning_chars": 0,
+          "total_ms": 1428.53,
+          "prompt_tokens": 2191,
+          "cached_tokens": 2190,
+          "completion_tokens": 11,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 740.04,
+          "first_delta_ms": 740.04,
+          "reasoning_chars": 0,
+          "total_ms": 741.49,
+          "prompt_tokens": 2191,
+          "cached_tokens": 2190,
+          "completion_tokens": 11,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 825.43,
+          "first_delta_ms": 825.43,
+          "reasoning_chars": 0,
+          "total_ms": 826.26,
+          "prompt_tokens": 2191,
+          "cached_tokens": 2190,
+          "completion_tokens": 11,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 714.27,
+          "first_delta_ms": 714.27,
+          "reasoning_chars": 0,
+          "total_ms": 715.41,
+          "prompt_tokens": 2191,
+          "cached_tokens": 2190,
+          "completion_tokens": 11,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 513.54,
+          "first_delta_ms": 513.54,
+          "reasoning_chars": 0,
+          "total_ms": 646.05,
+          "prompt_tokens": 104,
+          "cached_tokens": 103,
+          "completion_tokens": 159,
+          "decode_tps": 1308.17,
+          "decode_window_ms": 120.78,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 518.5,
+          "first_delta_ms": 518.5,
+          "reasoning_chars": 0,
+          "total_ms": 672.49,
+          "prompt_tokens": 104,
+          "cached_tokens": 103,
+          "completion_tokens": 159,
+          "decode_tps": 1143.97,
+          "decode_window_ms": 138.12,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 483.48,
+          "first_delta_ms": 483.48,
+          "reasoning_chars": 0,
+          "total_ms": 635.95,
+          "prompt_tokens": 104,
+          "cached_tokens": 103,
+          "completion_tokens": 159,
+          "decode_tps": 1126.25,
+          "decode_window_ms": 140.29,
+          "model_served": "kimi-k3p1-pro-ultrafast",
+          "error": null
+        }
+      ]
+    },
+    "accounts/fireworks/models/glm-5p3-flash": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 885.32,
+        "p95_ttft_ms": 1037.16,
+        "p50_first_delta_ms": 885.32,
+        "decode_tps_p50": 141.67,
+        "model_served": "glm-5p3-flash",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 903.78,
+          "first_delta_ms": 903.78,
+          "reasoning_chars": 0,
+          "total_ms": 913.53,
+          "prompt_tokens": 2184,
+          "cached_tokens": 844,
+          "completion_tokens": 6,
+          "decode_tps": null,
+          "decode_window_ms": 2.56,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 845.26,
+          "first_delta_ms": 845.26,
+          "reasoning_chars": 0,
+          "total_ms": 872.36,
+          "prompt_tokens": 2184,
+          "cached_tokens": 844,
+          "completion_tokens": 6,
+          "decode_tps": 235.3,
+          "decode_window_ms": 21.25,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 885.32,
+          "first_delta_ms": 885.32,
+          "reasoning_chars": 0,
+          "total_ms": 894.13,
+          "prompt_tokens": 2184,
+          "cached_tokens": 844,
+          "completion_tokens": 6,
+          "decode_tps": null,
+          "decode_window_ms": 4.14,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1070.5,
+          "first_delta_ms": 1070.5,
+          "reasoning_chars": 0,
+          "total_ms": 1071.55,
+          "prompt_tokens": 2184,
+          "cached_tokens": 844,
+          "completion_tokens": 6,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 819.26,
+          "first_delta_ms": 819.26,
+          "reasoning_chars": 0,
+          "total_ms": 832.9,
+          "prompt_tokens": 2184,
+          "cached_tokens": 844,
+          "completion_tokens": 6,
+          "decode_tps": null,
+          "decode_window_ms": 9.2,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 837.85,
+          "first_delta_ms": 837.85,
+          "reasoning_chars": 0,
+          "total_ms": 1730.96,
+          "prompt_tokens": 84,
+          "cached_tokens": 64,
+          "completion_tokens": 154,
+          "decode_tps": 173.07,
+          "decode_window_ms": 884.05,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 762.27,
+          "first_delta_ms": 762.27,
+          "reasoning_chars": 0,
+          "total_ms": 1848.17,
+          "prompt_tokens": 84,
+          "cached_tokens": 64,
+          "completion_tokens": 154,
+          "decode_tps": 141.67,
+          "decode_window_ms": 1079.96,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1530.79,
+          "first_delta_ms": 1530.79,
+          "reasoning_chars": 0,
+          "total_ms": 2652.58,
+          "prompt_tokens": 84,
+          "cached_tokens": 64,
+          "completion_tokens": 154,
+          "decode_tps": 137.13,
+          "decode_window_ms": 1115.74,
+          "model_served": "glm-5p3-flash",
+          "error": null
+        }
+      ]
+    },
+    "auto": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 1475.85,
+        "p95_ttft_ms": 2047.12,
+        "p50_first_delta_ms": 1475.85,
+        "decode_tps_p50": 470.09,
+        "model_served": "deepseek-v4p1-flash-1214",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "warmup_status": 200,
+        "warmup_error": null,
+        "decode_tps_samples": 3,
+        "throughput_ok": 3
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1475.85,
+          "first_delta_ms": 1475.85,
+          "reasoning_chars": 0,
+          "total_ms": 1479.19,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 2169.95,
+          "first_delta_ms": 2169.95,
+          "reasoning_chars": 0,
+          "total_ms": 2170.88,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1402.01,
+          "first_delta_ms": 1402.01,
+          "reasoning_chars": 0,
+          "total_ms": 1402.74,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1224.87,
+          "first_delta_ms": 1224.87,
+          "reasoning_chars": 0,
+          "total_ms": 1247.81,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1555.8,
+          "first_delta_ms": 1555.8,
+          "reasoning_chars": 0,
+          "total_ms": 1563.5,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.0,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1698.68,
+          "first_delta_ms": 1698.68,
+          "reasoning_chars": 0,
+          "total_ms": 2050.43,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 445.91,
+          "decode_window_ms": 340.88,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1122.18,
+          "first_delta_ms": 1122.18,
+          "reasoning_chars": 0,
+          "total_ms": 1446.81,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 470.09,
+          "decode_window_ms": 323.34,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1198.34,
+          "first_delta_ms": 1198.34,
+          "reasoning_chars": 0,
+          "total_ms": 1507.75,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 501.01,
+          "decode_window_ms": 303.39,
+          "model_served": "deepseek-v4p1-flash-1214",
+          "error": null
+        }
+      ]
+    }
+  },
+  "probe1_reasoning_ablation": {
+    "default": {
+      "summary": {
+        "n": 3,
+        "ok": 3,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 878.45,
+        "p95_ttft_ms": 887.64,
+        "p50_first_delta_ms": 816.94,
+        "decode_tps_p50": null,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 3,
+        "reasoning_chars_total": 391,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": null,
+        "completion_tokens_p50": 46.0
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 878.45,
+          "first_delta_ms": 816.94,
+          "reasoning_chars": 130,
+          "total_ms": 879.34,
+          "prompt_tokens": 1500,
+          "cached_tokens": 856,
+          "completion_tokens": 46,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 888.66,
+          "first_delta_ms": 887.94,
+          "reasoning_chars": 131,
+          "total_ms": 930.75,
+          "prompt_tokens": 1500,
+          "cached_tokens": 856,
+          "completion_tokens": 46,
+          "decode_tps": null,
+          "decode_window_ms": 0.86,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 784.34,
+          "first_delta_ms": 782.1,
+          "reasoning_chars": 130,
+          "total_ms": 790.31,
+          "prompt_tokens": 1500,
+          "cached_tokens": 856,
+          "completion_tokens": 46,
+          "decode_tps": null,
+          "decode_window_ms": 0.01,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        }
+      ]
+    },
+    "reasoning_effort_none": {
+      "summary": {
+        "n": 3,
+        "ok": 3,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 806.44,
+        "p95_ttft_ms": 822.01,
+        "p50_first_delta_ms": 806.44,
+        "decode_tps_p50": null,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 3,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "reasoning_effort": "none",
+        "completion_tokens_p50": 7.0
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 806.44,
+          "first_delta_ms": 806.44,
+          "reasoning_chars": 0,
+          "total_ms": 807.59,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 789.1,
+          "first_delta_ms": 789.1,
+          "reasoning_chars": 0,
+          "total_ms": 792.19,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 823.74,
+          "first_delta_ms": 823.74,
+          "reasoning_chars": 0,
+          "total_ms": 825.01,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        }
+      ]
+    }
+  },
+  "probe2_constrained": {
+    "unguided": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 793.46,
+        "p95_ttft_ms": 1591.84,
+        "p50_first_delta_ms": 793.46,
+        "decode_tps_p50": null,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "parse_valid": 5,
+        "parse_valid_rate": 1.0,
+        "warmup_status": 200,
+        "warmup_error": null,
+        "sample_text": "CLICK_AX 7",
+        "throughput": {
+          "n": 5,
+          "ok": 5,
+          "http_statuses": [
+            200
+          ],
+          "vision_accepted": true,
+          "p50_ttft_ms": 565.68,
+          "p95_ttft_ms": 608.26,
+          "p50_first_delta_ms": 565.68,
+          "decode_tps_p50": 2330.0,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "cached_token_hits": 0,
+          "reasoning_chars_total": 0,
+          "empty_content_responses": 0,
+          "errors": [],
+          "decode_tps_p50_measurable": 2330.0,
+          "decode_tps_samples": 5
+        }
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1707.1,
+          "first_delta_ms": 1707.1,
+          "reasoning_chars": 0,
+          "total_ms": 1708.1,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 682.77,
+          "first_delta_ms": 682.77,
+          "reasoning_chars": 0,
+          "total_ms": 683.76,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 793.46,
+          "first_delta_ms": 793.46,
+          "reasoning_chars": 0,
+          "total_ms": 794.51,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1130.78,
+          "first_delta_ms": 1130.78,
+          "reasoning_chars": 0,
+          "total_ms": 1131.25,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 680.95,
+          "first_delta_ms": 680.95,
+          "reasoning_chars": 0,
+          "total_ms": 681.58,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 570.92,
+          "first_delta_ms": 570.92,
+          "reasoning_chars": 0,
+          "total_ms": 633.75,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2525.59,
+          "decode_window_ms": 60.18,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 527.43,
+          "first_delta_ms": 527.43,
+          "reasoning_chars": 0,
+          "total_ms": 597.97,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2256.86,
+          "decode_window_ms": 67.35,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 563.58,
+          "first_delta_ms": 563.58,
+          "reasoning_chars": 0,
+          "total_ms": 634.17,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2330.0,
+          "decode_window_ms": 65.24,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 565.68,
+          "first_delta_ms": 565.68,
+          "reasoning_chars": 0,
+          "total_ms": 636.18,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2260.4,
+          "decode_window_ms": 67.24,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 617.59,
+          "first_delta_ms": 617.59,
+          "reasoning_chars": 0,
+          "total_ms": 675.43,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 4344.44,
+          "decode_window_ms": 34.99,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        }
+      ]
+    },
+    "grammar": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 882.34,
+        "p95_ttft_ms": 1475.6,
+        "p50_first_delta_ms": 882.34,
+        "decode_tps_p50": null,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "parse_valid": 5,
+        "parse_valid_rate": 1.0,
+        "warmup_status": 200,
+        "warmup_error": null,
+        "sample_text": "CLICK_AX 7",
+        "throughput": {
+          "n": 5,
+          "ok": 5,
+          "http_statuses": [
+            200
+          ],
+          "vision_accepted": true,
+          "p50_ttft_ms": 599.89,
+          "p95_ttft_ms": 1132.9,
+          "p50_first_delta_ms": 599.89,
+          "decode_tps_p50": 3196.46,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "cached_token_hits": 0,
+          "reasoning_chars_total": 0,
+          "empty_content_responses": 0,
+          "errors": [],
+          "decode_tps_p50_measurable": 3196.46,
+          "decode_tps_samples": 5
+        }
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 998.7,
+          "first_delta_ms": 998.7,
+          "reasoning_chars": 0,
+          "total_ms": 999.45,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 882.34,
+          "first_delta_ms": 882.34,
+          "reasoning_chars": 0,
+          "total_ms": 883.37,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1594.82,
+          "first_delta_ms": 1594.82,
+          "reasoning_chars": 0,
+          "total_ms": 1595.43,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 774.13,
+          "first_delta_ms": 774.13,
+          "reasoning_chars": 0,
+          "total_ms": 775.54,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 784.07,
+          "first_delta_ms": 784.07,
+          "reasoning_chars": 0,
+          "total_ms": 785.07,
+          "prompt_tokens": 1475,
+          "cached_tokens": 832,
+          "completion_tokens": 7,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "CLICK_AX 7"
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 552.95,
+          "first_delta_ms": 552.95,
+          "reasoning_chars": 0,
+          "total_ms": 613.93,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 2739.92,
+          "decode_window_ms": 55.48,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 563.37,
+          "first_delta_ms": 563.37,
+          "reasoning_chars": 0,
+          "total_ms": 618.46,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 3302.94,
+          "decode_window_ms": 46.02,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1254.65,
+          "first_delta_ms": 1254.65,
+          "reasoning_chars": 0,
+          "total_ms": 1304.79,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 3196.46,
+          "decode_window_ms": 47.55,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 599.89,
+          "first_delta_ms": 599.89,
+          "reasoning_chars": 0,
+          "total_ms": 634.16,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 6522.86,
+          "decode_window_ms": 23.3,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 645.92,
+          "first_delta_ms": 645.92,
+          "reasoning_chars": 0,
+          "total_ms": 704.19,
+          "prompt_tokens": 77,
+          "cached_tokens": 0,
+          "completion_tokens": 153,
+          "decode_tps": 3070.92,
+          "decode_window_ms": 49.5,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "TYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"\nTYPE \"The quick brown fox jumps over the lazy do"
+        }
+      ]
+    },
+    "json_schema": {
+      "summary": {
+        "n": 5,
+        "ok": 5,
+        "http_statuses": [
+          200
+        ],
+        "vision_accepted": true,
+        "p50_ttft_ms": 1090.3,
+        "p95_ttft_ms": 1530.55,
+        "p50_first_delta_ms": 1090.3,
+        "decode_tps_p50": null,
+        "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+        "cached_token_hits": 5,
+        "reasoning_chars_total": 0,
+        "empty_content_responses": 0,
+        "errors": [],
+        "parse_valid": 5,
+        "parse_valid_rate": 1.0,
+        "warmup_status": 200,
+        "warmup_error": null,
+        "sample_text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}",
+        "throughput": {
+          "n": 5,
+          "ok": 5,
+          "http_statuses": [
+            200
+          ],
+          "vision_accepted": true,
+          "p50_ttft_ms": 547.03,
+          "p95_ttft_ms": 565.43,
+          "p50_first_delta_ms": 547.03,
+          "decode_tps_p50": 1447.28,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "cached_token_hits": 4,
+          "reasoning_chars_total": 0,
+          "empty_content_responses": 0,
+          "errors": [],
+          "decode_tps_p50_measurable": 1447.28,
+          "decode_tps_samples": 5
+        }
+      },
+      "requests": [
+        {
+          "status": 200,
+          "ttft_ms": 1531.23,
+          "first_delta_ms": 1531.23,
+          "reasoning_chars": 0,
+          "total_ms": 1532.29,
+          "prompt_tokens": 1763,
+          "cached_tokens": 1120,
+          "completion_tokens": 17,
+          "decode_tps": null,
+          "decode_window_ms": 0.04,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1090.3,
+          "first_delta_ms": 1090.3,
+          "reasoning_chars": 0,
+          "total_ms": 1091.29,
+          "prompt_tokens": 1763,
+          "cached_tokens": 1120,
+          "completion_tokens": 17,
+          "decode_tps": null,
+          "decode_window_ms": 0.04,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 826.53,
+          "first_delta_ms": 826.53,
+          "reasoning_chars": 0,
+          "total_ms": 827.69,
+          "prompt_tokens": 1763,
+          "cached_tokens": 1120,
+          "completion_tokens": 17,
+          "decode_tps": null,
+          "decode_window_ms": 0.04,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 825.92,
+          "first_delta_ms": 825.92,
+          "reasoning_chars": 0,
+          "total_ms": 831.28,
+          "prompt_tokens": 1763,
+          "cached_tokens": 1120,
+          "completion_tokens": 17,
+          "decode_tps": null,
+          "decode_window_ms": 2.37,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 1527.84,
+          "first_delta_ms": 1527.84,
+          "reasoning_chars": 0,
+          "total_ms": 1529.2,
+          "prompt_tokens": 1763,
+          "cached_tokens": 1120,
+          "completion_tokens": 17,
+          "decode_tps": null,
+          "decode_window_ms": 0.03,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"CLICK_AX\",\"id\":7}]}"
+        }
+      ],
+      "throughput_requests": [
+        {
+          "status": 200,
+          "ttft_ms": 523.5,
+          "first_delta_ms": 523.5,
+          "reasoning_chars": 0,
+          "total_ms": 621.01,
+          "prompt_tokens": 365,
+          "cached_tokens": 236,
+          "completion_tokens": 230,
+          "decode_tps": 2623.91,
+          "decode_window_ms": 87.27,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\": [{\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 518.83,
+          "first_delta_ms": 518.83,
+          "reasoning_chars": 0,
+          "total_ms": 683.59,
+          "prompt_tokens": 365,
+          "cached_tokens": 236,
+          "completion_tokens": 230,
+          "decode_tps": 1447.28,
+          "decode_window_ms": 158.23,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\": [{\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 558.02,
+          "first_delta_ms": 558.02,
+          "reasoning_chars": 0,
+          "total_ms": 775.64,
+          "prompt_tokens": 365,
+          "cached_tokens": 236,
+          "completion_tokens": 230,
+          "decode_tps": 1055.85,
+          "decode_window_ms": 216.89,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\": [{\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 567.28,
+          "first_delta_ms": 567.28,
+          "reasoning_chars": 0,
+          "total_ms": 659.26,
+          "prompt_tokens": 365,
+          "cached_tokens": 0,
+          "completion_tokens": 198,
+          "decode_tps": 2208.39,
+          "decode_window_ms": 89.21,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\":[{\"op\":\"TYPE\",\"text\":\"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"},{\"op\":\"TYPE\",\"text\":\"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"},{\"op\":\"TYPE\",\"text\":\"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"},{\"op\":\"TYPE\",\"text\":\"The quick brown fox jumps over the lazy dog near the qu"
+        },
+        {
+          "status": 200,
+          "ttft_ms": 547.03,
+          "first_delta_ms": 547.03,
+          "reasoning_chars": 0,
+          "total_ms": 724.16,
+          "prompt_tokens": 365,
+          "cached_tokens": 236,
+          "completion_tokens": 230,
+          "decode_tps": 1333.17,
+          "decode_window_ms": 171.77,
+          "model_served": "deepseek-v4p1-flash-1017-ultrafast",
+          "error": null,
+          "text": "{\"actions\": [{\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy dog near the quiet riverbank at sunrise.\"}, {\"op\": \"TYPE\", \"text\": \"The quick brown fox jumps over the lazy"
+        }
+      ]
+    }
+  },
+  "probe3_prefix_cache": {
+    "summary": {
+      "prefix_chars": 6024,
+      "approx_prefix_tokens": 1506,
+      "n_turns": 5,
+      "ok_turns": 5,
+      "usage_present_all": true,
+      "prompt_tokens_present": true,
+      "completion_tokens_present": true,
+      "cached_tokens_present": true,
+      "cached_token_hits": 4,
+      "total_cached_tokens": 4514,
+      "prompt_tokens_first": 1265,
+      "p50_ttft_ms": 555.63
+    },
+    "turns": [
+      {
+        "turn": 0,
+        "status": 200,
+        "ttft_ms": 555.63,
+        "prompt_tokens": 1265,
+        "completion_tokens": 6,
+        "cached_tokens": 0,
+        "usage_in_final_chunk": true,
+        "usage_raw_keys": [
+          "completion_tokens",
+          "completion_tokens_details",
+          "cost",
+          "cost_details",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "error": null
+      },
+      {
+        "turn": 1,
+        "status": 200,
+        "ttft_ms": 563.24,
+        "prompt_tokens": 1265,
+        "completion_tokens": 6,
+        "cached_tokens": 1136,
+        "usage_in_final_chunk": true,
+        "usage_raw_keys": [
+          "completion_tokens",
+          "completion_tokens_details",
+          "cost",
+          "cost_details",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "error": null
+      },
+      {
+        "turn": 2,
+        "status": 200,
+        "ttft_ms": 544.38,
+        "prompt_tokens": 1265,
+        "completion_tokens": 6,
+        "cached_tokens": 1126,
+        "usage_in_final_chunk": true,
+        "usage_raw_keys": [
+          "completion_tokens",
+          "completion_tokens_details",
+          "cost",
+          "cost_details",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "error": null
+      },
+      {
+        "turn": 3,
+        "status": 200,
+        "ttft_ms": 557.1,
+        "prompt_tokens": 1265,
+        "completion_tokens": 6,
+        "cached_tokens": 1126,
+        "usage_in_final_chunk": true,
+        "usage_raw_keys": [
+          "completion_tokens",
+          "completion_tokens_details",
+          "cost",
+          "cost_details",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "error": null
+      },
+      {
+        "turn": 4,
+        "status": 200,
+        "ttft_ms": 518.77,
+        "prompt_tokens": 1265,
+        "completion_tokens": 6,
+        "cached_tokens": 1126,
+        "usage_in_final_chunk": true,
+        "usage_raw_keys": [
+          "completion_tokens",
+          "completion_tokens_details",
+          "cost",
+          "cost_details",
+          "prompt_tokens",
+          "prompt_tokens_details",
+          "total_tokens"
+        ],
+        "error": null
+      }
+    ]
+  },
+  "probe4_fanout": {
+    "stagger_0ms": {
+      "summary": {
+        "stagger_ms": 0,
+        "total_requests": 15,
+        "ok": 15,
+        "count_429": 0,
+        "rate_429": 0.0,
+        "http_statuses": [
+          200
+        ],
+        "p50_ttft_ms": 577.88,
+        "p95_ttft_ms": 1187.24,
+        "cached_token_hits": 12,
+        "total_cached_tokens": 13714
+      },
+      "bursts": [
+        {
+          "burst": 0,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            488.15,
+            504.6,
+            543.78
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 1,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            599.99,
+            1179.3,
+            605.99
+          ],
+          "cached_tokens": [
+            1142,
+            0,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 2,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            490.77,
+            1167.44,
+            566.78
+          ],
+          "cached_tokens": [
+            1142,
+            0,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 3,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            1150.32,
+            1205.77,
+            531.09
+          ],
+          "cached_tokens": [
+            1142,
+            0,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 4,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            577.88,
+            608.08,
+            548.11
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        }
+      ]
+    },
+    "stagger_25ms": {
+      "summary": {
+        "stagger_ms": 25,
+        "total_requests": 15,
+        "ok": 15,
+        "count_429": 0,
+        "rate_429": 0.0,
+        "http_statuses": [
+          200
+        ],
+        "p50_ttft_ms": 550.74,
+        "p95_ttft_ms": 1194.73,
+        "cached_token_hits": 15,
+        "total_cached_tokens": 17140
+      },
+      "bursts": [
+        {
+          "burst": 0,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            500.75,
+            545.19,
+            510.11
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 1,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            533.23,
+            523.91,
+            1170.76
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 2,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            556.06,
+            592.64,
+            550.74
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 3,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            494.03,
+            505.05,
+            1250.66
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        },
+        {
+          "burst": 4,
+          "statuses": [
+            200,
+            200,
+            200
+          ],
+          "ttft_ms": [
+            611.16,
+            617.84,
+            560.36
+          ],
+          "cached_tokens": [
+            1142,
+            1142,
+            1144
+          ],
+          "errors": []
+        }
+      ]
+    }
+  },
+  "probe5_cancel": {
+    "summary": {
+      "cancels_attempted": 5,
+      "cancels_clean": 5,
+      "pool_healthy": true,
+      "post_cancel_status": 200,
+      "post_cancel_ttft_ms": 997.02,
+      "post_cancel_text": "OK"
+    },
+    "cancels": [
+      {
+        "i": 0,
+        "status": 200,
+        "content_chunks_before_cancel": 15,
+        "cancelled": true,
+        "elapsed_ms": 593.91,
+        "error": null
+      },
+      {
+        "i": 1,
+        "status": 200,
+        "content_chunks_before_cancel": 15,
+        "cancelled": true,
+        "elapsed_ms": 607.17,
+        "error": null
+      },
+      {
+        "i": 2,
+        "status": 200,
+        "content_chunks_before_cancel": 15,
+        "cancelled": true,
+        "elapsed_ms": 1264.11,
+        "error": null
+      },
+      {
+        "i": 3,
+        "status": 200,
+        "content_chunks_before_cancel": 15,
+        "cancelled": true,
+        "elapsed_ms": 630.93,
+        "error": null
+      },
+      {
+        "i": 4,
+        "status": 200,
+        "content_chunks_before_cancel": 15,
+        "cancelled": true,
+        "elapsed_ms": 650.76,
+        "error": null
+      }
+    ]
+  },
+  "probe6_local_tooling": {
+    "pillow_jpeg_1280x800_q70": {
+      "p50_encode_ms": 2.62,
+      "p95_encode_ms": 3.68,
+      "bytes": 41897
+    },
+    "swiftc": {
+      "available": true,
+      "path": "/usr/bin/swiftc",
+      "version": "Apple Swift version 6.3.1 (swiftlang-6.3.1.1.2 clang-2100.0.123.102)"
+    },
+    "asr": {
+      "parakeet_mlx_installed": false,
+      "whisper_cpp_installed": true,
+      "whisper_paths": [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli"
+      ],
+      "recommendation": "whisper.cpp"
+    }
+  },
+  "decisions": {
+    "primary_ultrafast_model": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+    "standard_baseline_model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "vision_mode": "two_stage_glm_vlm",
+    "wire_mode": "grammar",
+    "fanout_stagger_ms": 25,
+    "kimi_available": true
+  }
+}
