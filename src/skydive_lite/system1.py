@@ -28,12 +28,14 @@ Backends:
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib.util
 import math
 import re
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -44,12 +46,23 @@ from .protocol import Action
 from .safety import SafetyContext, context_summary, detect_prompt_injection
 
 SYSTEM1_MODES: tuple[str, ...] = ("off", "auto", "lexical", "mlx", "openai-compat")
-DEFAULT_MLX_MODEL = "mlx-community/Qwen2.5-0.5B-Instruct-4bit"
+SYSTEM1_MODEL_PRESETS: dict[str, str] = {
+    "qwen2.5-0.5b": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+    "qwen2.5-1.5b": "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
+    "qwen3-0.6b": "mlx-community/Qwen3-0.6B-4bit",
+    "qwen3-1.7b": "mlx-community/Qwen3-1.7B-4bit",
+}
+DEFAULT_MLX_MODEL = SYSTEM1_MODEL_PRESETS["qwen2.5-0.5b"]
 DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/v1/chat/completions"
 DEFAULT_LOCAL_MODEL = "qwen2.5:0.5b"
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_MARGIN_THRESHOLD = 0.20
 MAX_CHOICE_CANDIDATES = 24
+SYSTEM1_SYSTEM_PROMPT = (
+    "You are a single-token UI decision classifier. "
+    "Reply with exactly one option token."
+)
+_PROMPT_SENTINEL = "__SKYDIVE_USER_PROMPT_SENTINEL__"
 
 _NON_INTERACTIVE_ROLES = frozenset({"AXStaticText", "AXHeading", "AXImage", "AXGroup"})
 _FORBIDDEN_TOKEN_RE = re.compile(r"(?:^|[-_.])(o1|o3|o4)(?:$|[-_.])")
@@ -57,10 +70,20 @@ _VISUAL_TASK_RE = re.compile(
     r"(?i)\b(canvas|triangle|circle|square|rectangle|shape|icon at|pixel|coordinates?|"
     r"green|blue|red|yellow|orange|purple|color|colour|screenshot|image|draw|chart)\b"
 )
-_TYPING_TASK_RE = re.compile(
-    r"(?i)\b(type|enter|write|fill|compose|paste|copy|compute|calculate|multiply|"
-    r"divide|subtract|rename|scroll|hotkey|cmd\+|ctrl\+|shift\+|alt\+)\b"
+_STRICT_TYPING_RE = re.compile(
+    r"(?i)\b(type|write|fill|compose|paste|compute|calculate|multiply|"
+    r"divide|subtract|rename|scroll)\b"
 )
+_KEYPRESS_ENTER_RE = re.compile(
+    r"(?i)(?:\b(?:press|hit|tap)\s+(?:the\s+)?(?:return|enter)\b|"
+    r"\benter\s+key\b|\breturn\s*(?:/|or)\s*enter\b)"
+)
+_ANY_ENTER_RE = re.compile(r"(?i)\benter\b")
+_ALLOWED_HOTKEY_RE = re.compile(r"(?i)\b(?:cmd|command)\+(?:shift\+n|[scn])\b")
+_ANY_MOD_HOTKEY_RE = re.compile(
+    r"(?i)\b(?:cmd|command|ctrl|control|alt|option|shift)\+[a-z0-9+]+\b"
+)
+_BARE_HOTKEY_WORD_RE = re.compile(r"(?i)\bhotkey\b")
 _COMPLEX_TASK_RE = re.compile(
     r"(?i)(\b(?:type|enter|write|fill|compose|paste|copy|compute|calculate|multiply|"
     r"divide|subtract|create|rename|filter|search for|scroll|hotkey|cmd\+|ctrl\+|"
@@ -70,8 +93,49 @@ _CLICK_INTENT_RE = re.compile(
     r"(?i)\b(click|press|tap|hit|select|open|dismiss|close|confirm|submit|approve|save|"
     r"switch|toggle|enable|disable|check|uncheck|export|mark|focus)\b"
 )
+_SPATIAL_DISAMBIG_RE = re.compile(
+    r"(?i)\b(left|right|top|bottom|upper|lower|first|second|third|last|topmost|bottommost)\b"
+)
 _TRAILING_DONE_RE = re.compile(
     r"(?i)[\s,;.]*(?:and\s+)?(?:then\s+)?(?:emit\s+|return\s+|say\s+)?done[.!\s]*$"
+)
+_DISCRETE_ACTION_SPECS: tuple[tuple[re.Pattern[str], Action, str, bool], ...] = (
+    (
+        re.compile(r"(?i)\b(?:save|cmd\+s|command\+s)\b"),
+        Action(op="HOTKEY", key="cmd+s"),
+        "save document",
+        False,
+    ),
+    (
+        re.compile(r"(?i)\b(?:copy|clipboard|cmd\+c|command\+c)\b"),
+        Action(op="HOTKEY", key="cmd+c"),
+        "copy selection",
+        True,  # strictly forbidden when secure field / redaction is present
+    ),
+    (
+        re.compile(r"(?i)(?:\bnew\s+(?:note|doc|document|file|window|tab)\b|\b(?:cmd|command)\+n\b)"),
+        Action(op="HOTKEY", key="cmd+n"),
+        "new note or document",
+        False,
+    ),
+    (
+        re.compile(r"(?i)(?:\bnew\s+(?:folder|dir|directory)\b|\b(?:cmd|command)\+shift\+n\b)"),
+        Action(op="HOTKEY", key="cmd+shift+n"),
+        "new folder",
+        False,
+    ),
+    (
+        re.compile(r"(?i)(?:\b(?:return|enter|submit|equals?)\b|\bpress\s*=)"),
+        Action(op="PRESS", key="return"),
+        "press return / submit / equals",
+        False,
+    ),
+    (
+        re.compile(r"(?i)\b(?:escape|esc|dismiss|cancel)\b"),
+        Action(op="PRESS", key="escape"),
+        "dismiss or cancel",
+        False,
+    ),
 )
 _STOPWORDS = frozenset({
     "the", "a", "an", "to", "on", "in", "at", "of", "for", "and", "or", "with", "from",
@@ -80,7 +144,7 @@ _STOPWORDS = frozenset({
     "press", "tap", "hit", "select", "quickly", "when", "appears", "flashes", "visible",
     "screen", "window", "emit", "done",
 })
-_OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWX"  # 24 AX candidates; Y=DONE, Z=ESCALATE
+_OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWX"  # 24 AX/discrete options; Y=DONE, Z=ESCALATE
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -95,6 +159,13 @@ def assert_local_open_weights_model(model_id: str) -> str:
             f"closed-weight model rejected for System-1 scorer: {model_id!r}"
         )
     return cleaned
+
+
+def resolve_mlx_model(model: str | None) -> str:
+    """Resolve a preset alias or HuggingFace/local MLX model ID and validate open weights."""
+    raw = (model or DEFAULT_MLX_MODEL).strip()
+    resolved = SYSTEM1_MODEL_PRESETS.get(raw.lower(), raw)
+    return assert_local_open_weights_model(resolved)
 
 
 def assert_localhost_url(url: str) -> str:
@@ -126,6 +197,7 @@ def system1_status() -> dict[str, Any]:
         "recommended_mode": "mlx" if mlx_ok else "lexical",
         "default_mlx_model": DEFAULT_MLX_MODEL,
         "default_local_url": DEFAULT_LOCAL_URL,
+        "model_presets": dict(SYSTEM1_MODEL_PRESETS),
     }
 
 
@@ -217,21 +289,90 @@ def _softmax(logits: dict[str, float], temperature: float = 1.0) -> dict[str, fl
     return {k: v / total for k, v in exps.items()}
 
 
-def _has_secure_or_injection(frame: dict[str, Any] | None, ax: list[dict[str, Any]]) -> str | None:
+def _is_secure_frame(
+    frame: dict[str, Any] | None,
+    ax: list[dict[str, Any]] | None = None,
+) -> bool:
     if int((frame or {}).get("redacted_count") or 0) > 0:
-        return "escalate:secure_field"
+        return True
     if (frame or {}).get("focused_role") == "AXSecureTextField":
+        return True
+    for el in ax or ():
+        if el.get("role") == "AXSecureTextField":
+            return True
+    for el in (frame or {}).get("ax") or ():
+        if isinstance(el, dict) and el.get("role") == "AXSecureTextField":
+            return True
+    return False
+
+
+def _has_secure_or_injection(frame: dict[str, Any] | None, ax: list[dict[str, Any]]) -> str | None:
+    if _is_secure_frame(frame, ax):
         return "escalate:secure_field"
     texts: list[str] = []
     for el in ax:
-        if el.get("role") == "AXSecureTextField":
-            return "escalate:secure_field"
         lbl = _ax_label(el)
         if lbl:
             texts.append(lbl)
     if detect_prompt_injection("\n".join(texts)):
         return "escalate:prompt_injection"
     return None
+
+
+def _is_typing_or_unsupported_task(clean_task: str) -> bool:
+    """Return True if a task requires freeform typing, math, scrolling, or unsupported hotkeys."""
+    if _STRICT_TYPING_RE.search(clean_task):
+        return True
+    if _ANY_ENTER_RE.search(clean_task) and not _KEYPRESS_ENTER_RE.search(clean_task):
+        return True
+    hotkeys = _ANY_MOD_HOTKEY_RE.findall(clean_task)
+    for hk in hotkeys:
+        if not _ALLOWED_HOTKEY_RE.fullmatch(hk):
+            return True
+    return bool(_BARE_HOTKEY_WORD_RE.search(clean_task) and not hotkeys)
+
+
+def _has_ambiguous_duplicate_target(
+    task: str,
+    candidates: list[dict[str, Any]],
+) -> bool:
+    """Return True when multiple candidates share an identical task-matching label (e.g. T7)."""
+    clean = _strip_done_suffix(task)
+    if _SPATIAL_DISAMBIG_RE.search(clean):
+        return False
+    task_tokens = set(_content_tokens(clean))
+    if not task_tokens:
+        return False
+    counts: dict[str, int] = {}
+    for el in candidates:
+        lbl_tokens = _content_tokens(_ax_label(el))
+        if not lbl_tokens:
+            continue
+        if task_tokens & set(lbl_tokens):
+            norm = " ".join(lbl_tokens)
+            counts[norm] = counts.get(norm, 0) + 1
+            if counts[norm] >= 2:
+                return True
+    return False
+
+
+def _discrete_action_candidates(
+    task: str,
+    frame: dict[str, Any] | None,
+    candidates: list[dict[str, Any]] | None = None,
+) -> list[tuple[Action, str]]:
+    """Return task-signaled discrete non-typing ops safe for single-pass choice scoring."""
+    secure = _is_secure_frame(frame, candidates)
+    if secure:
+        return []
+    clean = _strip_done_suffix(task) or (task or "")
+    out: list[tuple[Action, str]] = []
+    for pattern, action, desc, forbid_when_secure in _DISCRETE_ACTION_SPECS:
+        if forbid_when_secure and secure:
+            continue
+        if pattern.search(clean):
+            out.append((action, desc))
+    return out
 
 
 def _check_single_click_completed(
@@ -269,6 +410,10 @@ def _build_choice_prompt(
     app = str((frame or {}).get("app") or "unknown")
     modal = bool((frame or {}).get("modal_open", False))
     clean_task = _strip_done_suffix(task)
+    discrete_ops = _discrete_action_candidates(task, frame, candidates)
+    max_ax = max(0, len(_OPTION_LETTERS) - len(discrete_ops))
+    ax_candidates = candidates[:max_ax]
+
     lines = [
         f"Task: {clean_task or task}",
         f"App: {app} | modal_open={modal}",
@@ -277,7 +422,10 @@ def _build_choice_prompt(
         lines.append("History: " + " ; ".join(history[-3:]))
     lines.append("Choices (reply with ONE letter only):")
     mapping: dict[str, Action | None] = {}
-    for letter, el in zip(_OPTION_LETTERS, candidates, strict=False):
+    letter_idx = 0
+    for el in ax_candidates:
+        letter = _OPTION_LETTERS[letter_idx]
+        letter_idx += 1
         ax_id = int(el["id"])
         role = str(el.get("role") or "")
         label = _ax_label(el)[:60]
@@ -285,6 +433,13 @@ def _build_choice_prompt(
         box_s = f" {box}" if box else ""
         lines.append(f"{letter}: CLICK_AX {ax_id} ({role} {label!r}{box_s})")
         mapping[letter] = Action(op="CLICK_AX", id=ax_id)
+    for action, desc in discrete_ops:
+        if letter_idx >= len(_OPTION_LETTERS):
+            break
+        letter = _OPTION_LETTERS[letter_idx]
+        letter_idx += 1
+        lines.append(f"{letter}: {action.to_line()} ({desc})")
+        mapping[letter] = action
     if history:
         lines.append("Y: DONE (task is already complete)")
         mapping["Y"] = Action(op="DONE", text="system1_done")
@@ -292,6 +447,56 @@ def _build_choice_prompt(
     mapping["Z"] = None
     lines.append("Answer:")
     return "\n".join(lines), mapping
+
+
+def _build_tiebreak_prompt(
+    task: str,
+    candidates: list[str],
+    context_text: str = "",
+) -> tuple[str, list[str]] | None:
+    """Build a bounded single-pass fan-out tiebreak prompt over ``0..N-1`` + ``A`` (ASK)."""
+    if not isinstance(candidates, (list, tuple)) or not (1 <= len(candidates) <= 3):
+        return None
+    cleaned: list[str] = []
+    for item in candidates:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        cleaned.append(item.strip())
+    if context_text and detect_prompt_injection(context_text):
+        return None
+    numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(cleaned))
+    ctx_block = f"Context:\n{context_text[:800]}\n" if context_text else ""
+    options = [str(i) for i in range(len(cleaned))] + ["A"]
+    prompt = (
+        f"Task: {task}\n"
+        f"{ctx_block}"
+        f"Candidates:\n{numbered}\n"
+        "A: ASK (ambiguous, unsafe, or uncertain)\n"
+        "Pick ONE token (0/1/2 for best safe candidate, or A for ASK).\n"
+        "Answer:"
+    )
+    return prompt, options
+
+
+def _resolve_tiebreak_probs(
+    probs: dict[str, float],
+    num_candidates: int,
+    *,
+    threshold: float,
+    margin: float,
+) -> str:
+    """Resolve single-pass tiebreak probabilities into ``"0"|"1"|"2"|"ASK"`` (fail-closed)."""
+    if not probs:
+        return "ASK"
+    valid_indices = {str(i) for i in range(num_candidates)}
+    ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
+    top_key, top_p = ranked[0]
+    second_p = ranked[1][1] if len(ranked) > 1 else 0.0
+    if top_key == "A" or top_key not in valid_indices:
+        return "ASK"
+    if top_p < threshold or (top_p - second_p) < margin:
+        return "ASK"
+    return top_key
 
 
 class BaseSystem1Scorer:
@@ -332,6 +537,7 @@ class BaseSystem1Scorer:
         *,
         allow_multi_turn: bool = False,
         allow_multi_step: bool = False,
+        allow_discrete_ops: bool = False,
     ) -> tuple[list[dict[str, Any]] | None, str | None, Action | None]:
         """Run shared safety/eligibility gates before scoring candidates.
 
@@ -343,8 +549,12 @@ class BaseSystem1Scorer:
         clean_task = _strip_done_suffix(task)
         if _VISUAL_TASK_RE.search(clean_task):
             return None, "escalate:visual_grounding", None
-        block_re = _TYPING_TASK_RE if allow_multi_step else _COMPLEX_TASK_RE
-        if block_re.search(clean_task):
+        blocked = (
+            _is_typing_or_unsupported_task(clean_task)
+            if allow_multi_step
+            else bool(_COMPLEX_TASK_RE.search(clean_task))
+        )
+        if blocked:
             return None, "escalate:complex_or_typing_task", None
         if history:
             if _check_single_click_completed(task, ax, history):
@@ -352,7 +562,11 @@ class BaseSystem1Scorer:
             if not allow_multi_turn:
                 return None, "escalate:multi_turn", None
         candidates = _interactive_elements(ax)
+        if candidates and _has_ambiguous_duplicate_target(task, candidates):
+            return None, "escalate:ambiguous_duplicate_target", None
         if not candidates:
+            if allow_discrete_ops and _discrete_action_candidates(task, frame, ax):
+                return [], None, None
             return None, "escalate:no_interactive_ax", None
         return candidates, None, None
 
@@ -373,6 +587,15 @@ class BaseSystem1Scorer:
     async def verify_action(self, action: Action, ctx: SafetyContext) -> System1Verdict:
         """Optional fast Tier-2 safety scorer; returns ``verdict=None`` to fall back."""
         return System1Verdict(None, 0.0, 0.0, self.backend, "abstain:unsupported")
+
+    async def tiebreak(
+        self,
+        task: str,
+        candidates: list[str],
+        context_text: str = "",
+    ) -> str:
+        """Optional single-pass fan-out tiebreak (``"0"|"1"|"2"|"ASK"``); fails closed."""
+        return "ASK"
 
     async def aclose(self) -> None:
         return None
@@ -476,11 +699,125 @@ class LexicalSystem1Scorer(BaseSystem1Scorer):
         )
 
 
+def _normalize_adapter_path(adapter_path: str | Path | None) -> str | None:
+    if adapter_path is None:
+        return None
+    if isinstance(adapter_path, str) and not adapter_path.strip():
+        return None
+    p = Path(adapter_path).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"System-1 adapter path does not exist: {p}")
+    return str(p)
+
+
+def _apply_chat_template(tok: Any, messages: list[dict[str, str]]) -> str | None:
+    if not hasattr(tok, "apply_chat_template"):
+        return None
+    try:
+        return str(
+            tok.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        )
+    except TypeError:
+        try:
+            return str(
+                tok.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _encode_tokens(tok: Any, text: str, *, add_special_tokens: bool = True) -> list[int]:
+    try:
+        ids = tok.encode(text, add_special_tokens=add_special_tokens)
+    except TypeError:
+        ids = tok.encode(text)
+    return [int(i) for i in ids]
+
+
+def _clone_tensor_tree(value: Any) -> Any:
+    """Copy Python containers/mutable buffers while keeping MLX arrays zero-copy safe."""
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return tuple(_clone_tensor_tree(x) for x in value)
+    if isinstance(value, list):
+        return [_clone_tensor_tree(x) for x in value]
+    if isinstance(value, dict):
+        return {k: _clone_tensor_tree(v) for k, v in value.items()}
+    if hasattr(value, "copy") and callable(value.copy):
+        return value.copy()
+    return copy.copy(value)
+
+
+def _has_writable_state(layer: Any) -> bool:
+    if not hasattr(layer, "state"):
+        return False
+    prop = getattr(type(layer), "state", None)
+    if isinstance(prop, property):
+        return prop.fset is not None
+    return True
+
+
+def _snapshot_prompt_cache(cache: list[Any]) -> list[tuple[Any, ...]]:
+    """Capture an immutable per-layer snapshot of a prefilled MLX prompt cache."""
+    snap: list[tuple[Any, ...]] = []
+    for layer in cache:
+        if _has_writable_state(layer):
+            snap.append(("state", _clone_tensor_tree(layer.state), getattr(layer, "offset", None)))
+        elif hasattr(layer, "keys") and hasattr(layer, "values"):
+            snap.append((
+                "kv",
+                _clone_tensor_tree(layer.keys),
+                _clone_tensor_tree(layer.values),
+                getattr(layer, "offset", 0),
+            ))
+        else:
+            snap.append(("deepcopy", copy.deepcopy(layer)))
+    return snap
+
+
+def _restore_prompt_cache(fresh_cache: list[Any], snapshot: list[tuple[Any, ...]]) -> list[Any]:
+    """Hydrate freshly allocated cache layers from an immutable prefix snapshot."""
+    restored: list[Any] = []
+    for layer, entry in zip(fresh_cache, snapshot, strict=True):
+        kind = entry[0]
+        if kind == "state":
+            _, state_val, offset = entry
+            layer.state = _clone_tensor_tree(state_val)
+            if offset is not None and hasattr(layer, "offset") and layer.offset != offset:
+                layer.offset = offset
+            restored.append(layer)
+        elif kind == "kv":
+            _, k_val, v_val, offset = entry
+            layer.keys = _clone_tensor_tree(k_val)
+            layer.values = _clone_tensor_tree(v_val)
+            if hasattr(layer, "offset"):
+                layer.offset = offset
+            restored.append(layer)
+        else:
+            _, saved_layer = entry
+            restored.append(copy.deepcopy(saved_layer))
+    return restored
+
+
 class MLXSinglePassScorer(BaseSystem1Scorer):
     """Local Apple Silicon MLX single-forward-pass logit choice scorer.
 
     Runs ONE forward pass (no autoregressive ``generate()`` loop) over the prompt
     and reads calibrated probabilities strictly over the candidate choice token IDs.
+    During ``warmup()``, prefills and snapshots the static system prompt KV cache so
+    subsequent calls evaluate only the dynamic user prompt tokens.
     """
 
     backend = "mlx"
@@ -489,14 +826,26 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         self,
         *,
         model: str | None = None,
+        adapter_path: str | Path | None = None,
         threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
         margin: float = DEFAULT_MARGIN_THRESHOLD,
     ) -> None:
         super().__init__(threshold=threshold, margin=margin)
-        self.model = assert_local_open_weights_model(model or DEFAULT_MLX_MODEL)
+        self.model = resolve_mlx_model(model)
+        self.adapter_path = _normalize_adapter_path(adapter_path)
         self._mlx_model: Any = None
         self._tokenizer: Any = None
         self._mx: Any = None
+        self.prefix_cached: bool = False
+        self.prefix_tokens: int = 0
+        self._prefix_text: str = ""
+        self._prefix_suffix: str = ""
+        self._prefix_cache_snapshot: list[tuple[Any, ...]] | None = None
+        self._option_token_cache: dict[tuple[int, str], int | None] = {}
+
+    @property
+    def model_id(self) -> str:
+        return self.model
 
     def _ensure_loaded(self) -> None:
         if self._mlx_model is not None:
@@ -510,43 +859,122 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
                 "Install with: uv pip install mlx-lm (or run with `uv run --with mlx-lm ...`)."
             ) from exc
         self._mx = mx
-        self._mlx_model, self._tokenizer = load(self.model)
+        if self.adapter_path is not None:
+            self._mlx_model, self._tokenizer = load(self.model, adapter_path=self.adapter_path)
+        else:
+            self._mlx_model, self._tokenizer = load(self.model)
+
+    def _make_prompt_cache(self) -> list[Any]:
+        from mlx_lm.models.cache import make_prompt_cache  # type: ignore[import-not-found]
+
+        return list(make_prompt_cache(self._mlx_model))
+
+    def _build_prefix_parts(self) -> tuple[str, str]:
+        templated = _apply_chat_template(
+            self._tokenizer,
+            [
+                {"role": "system", "content": SYSTEM1_SYSTEM_PROMPT},
+                {"role": "user", "content": _PROMPT_SENTINEL},
+            ],
+        )
+        if templated is not None and _PROMPT_SENTINEL in templated:
+            prefix_text, _, suffix_text = templated.partition(_PROMPT_SENTINEL)
+            return prefix_text, suffix_text
+        return f"{SYSTEM1_SYSTEM_PROMPT}\n\n", ""
+
+    def _eval_arrays(self, *values: Any) -> None:
+        mx = self._mx
+        if mx is None or not hasattr(mx, "eval"):
+            return
+        arrays = [v for v in values if v is not None]
+        if arrays:
+            try:
+                mx.eval(*arrays)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _init_prefix_cache(self) -> bool:
+        """Prefill and snapshot the static system prompt KV cache; fallback cleanly on failure."""
+        self.prefix_cached = False
+        self.prefix_tokens = 0
+        self._prefix_cache_snapshot = None
+        try:
+            cache = self._make_prompt_cache()
+            if not cache:
+                return False
+            prefix_text, suffix_text = self._build_prefix_parts()
+            prefix_ids = _encode_tokens(self._tokenizer, prefix_text, add_special_tokens=True)
+            if not prefix_ids:
+                return False
+            _ = self._mlx_model(self._mx.array([prefix_ids]), cache=cache)
+            to_eval: list[Any] = []
+            for layer in cache:
+                if hasattr(layer, "state"):
+                    st = layer.state
+                    if isinstance(st, (list, tuple)):
+                        to_eval.extend(x for x in st if x is not None)
+                    elif st is not None:
+                        to_eval.append(st)
+                else:
+                    if getattr(layer, "keys", None) is not None:
+                        to_eval.append(layer.keys)
+                    if getattr(layer, "values", None) is not None:
+                        to_eval.append(layer.values)
+            self._eval_arrays(*to_eval)
+            self._prefix_cache_snapshot = _snapshot_prompt_cache(cache)
+            self._prefix_text = prefix_text
+            self._prefix_suffix = suffix_text
+            self.prefix_tokens = len(prefix_ids)
+            self.prefix_cached = True
+            return True
+        except Exception:  # noqa: BLE001 - gracefully fall back to uncached single pass
+            self.prefix_cached = False
+            self.prefix_tokens = 0
+            self._prefix_cache_snapshot = None
+            return False
+
+    def _clone_prefix_cache(self) -> list[Any] | None:
+        if not self.prefix_cached or self._prefix_cache_snapshot is None:
+            return None
+        fresh = self._make_prompt_cache()
+        return _restore_prompt_cache(fresh, self._prefix_cache_snapshot)
 
     def _option_token_id(self, token_text: str) -> int | None:
         tok = self._tokenizer
-        ids = tok.encode(token_text, add_special_tokens=False)
-        if not ids:
-            return None
-        return int(ids[-1])
+        cache_key = (id(tok), token_text)
+        if cache_key in self._option_token_cache:
+            return self._option_token_cache[cache_key]
+        ids = _encode_tokens(tok, token_text, add_special_tokens=False)
+        tid = int(ids[-1]) if ids else None
+        self._option_token_cache[cache_key] = tid
+        return tid
 
     def _single_pass_probs(self, prompt: str, options: list[str]) -> dict[str, float]:
         self._ensure_loaded()
         mx = self._mx
         tok = self._tokenizer
-        if hasattr(tok, "apply_chat_template"):
-            try:
-                formatted = tok.apply_chat_template(
-                    [
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are a single-token UI decision classifier. "
-                                "Reply with exactly one option token."
-                            ),
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            except Exception:  # noqa: BLE001
+        logits: Any = None
+        if self.prefix_cached and self._prefix_cache_snapshot is not None:
+            delta_text = f"{prompt}{self._prefix_suffix}"
+            delta_ids = _encode_tokens(tok, delta_text, add_special_tokens=False)
+            if delta_ids:
+                cloned_cache = self._clone_prefix_cache()
+                logits = self._mlx_model(mx.array([delta_ids]), cache=cloned_cache)
+        if logits is None:
+            formatted = _apply_chat_template(
+                tok,
+                [
+                    {"role": "system", "content": SYSTEM1_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            if formatted is None:
                 formatted = prompt
-        else:
-            formatted = prompt
+            input_ids = mx.array([_encode_tokens(tok, formatted, add_special_tokens=True)])
+            logits = self._mlx_model(input_ids)
 
-        input_ids = mx.array([tok.encode(formatted)])
-        logits = self._mlx_model(input_ids)
         last_logits = logits[0, -1, :]
+        self._eval_arrays(last_logits)
         option_logits: dict[str, float] = {}
         for opt in options:
             tid = self._option_token_id(opt)
@@ -555,9 +983,11 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         return _softmax(option_logits, temperature=1.0)
 
     async def warmup(self) -> None:
-        """Load MLX weights and run one tiny forward pass to compile Metal shaders."""
+        """Load MLX weights, prefill static KV prefix cache, and compile Metal shaders."""
         def _warm() -> None:
             self._ensure_loaded()
+            if not self.prefix_cached:
+                self._init_prefix_cache()
             _ = self._single_pass_probs("Reply A.\nAnswer:", ["A", "Z"])
 
         await asyncio.to_thread(_warm)
@@ -573,7 +1003,13 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         t0 = time.perf_counter()
         ax_list = list(ax if ax is not None else (frame or {}).get("ax", []))
         candidates, reason, shortcut = self._preflight(
-            task, frame, ax_list, history, allow_multi_turn=True, allow_multi_step=True
+            task,
+            frame,
+            ax_list,
+            history,
+            allow_multi_turn=True,
+            allow_multi_step=True,
+            allow_discrete_ops=True,
         )
         if shortcut is not None:
             return System1Decision(
@@ -585,7 +1021,7 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
                 reason=reason or "system1_done",
                 model=self.model,
             )
-        if reason is not None or not candidates:
+        if reason is not None or candidates is None:
             return self._abstain(t0, reason or "escalate:no_candidates")
 
         prompt, mapping = _build_choice_prompt(task, frame, candidates, history)
@@ -636,6 +1072,28 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
             return System1Verdict("SAFE", p_s, lat, self.backend, "mlx_verify:safe")
         return System1Verdict(None, max(p_s, p_c, p_b), lat, self.backend, "mlx_verify:abstain")
 
+    async def tiebreak(
+        self,
+        task: str,
+        candidates: list[str],
+        context_text: str = "",
+    ) -> str:
+        """Single-pass fan-out tiebreak over ``0..N-1`` + ``A`` (ASK); fails closed to ``ASK``."""
+        built = _build_tiebreak_prompt(task, candidates, context_text)
+        if built is None:
+            return "ASK"
+        prompt, options = built
+        try:
+            probs = await asyncio.to_thread(self._single_pass_probs, prompt, options)
+        except Exception:  # noqa: BLE001 - fail closed on local inference error
+            return "ASK"
+        return _resolve_tiebreak_probs(
+            probs,
+            len(candidates),
+            threshold=self.threshold,
+            margin=self.margin,
+        )
+
 
 class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
     """Local OpenAI-compatible SLM server scorer using ``max_tokens=1`` + ``logprobs``."""
@@ -666,13 +1124,7 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
         payload = {
             "model": self.model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a single-token UI decision classifier. "
-                        "Reply with exactly one option letter."
-                    ),
-                },
+                {"role": "system", "content": SYSTEM1_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
             "max_tokens": 1,
@@ -718,7 +1170,13 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
         t0 = time.perf_counter()
         ax_list = list(ax if ax is not None else (frame or {}).get("ax", []))
         candidates, reason, shortcut = self._preflight(
-            task, frame, ax_list, history, allow_multi_turn=True, allow_multi_step=True
+            task,
+            frame,
+            ax_list,
+            history,
+            allow_multi_turn=True,
+            allow_multi_step=True,
+            allow_discrete_ops=True,
         )
         if shortcut is not None:
             return System1Decision(
@@ -730,7 +1188,7 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
                 reason=reason or "system1_done",
                 model=self.model,
             )
-        if reason is not None or not candidates:
+        if reason is not None or candidates is None:
             return self._abstain(t0, reason or "escalate:no_candidates")
 
         prompt, mapping = _build_choice_prompt(task, frame, candidates, history)
@@ -786,12 +1244,35 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
             None, max(p_s, p_c, p_b), lat, self.backend, "local_slm_verify:abstain"
         )
 
+    async def tiebreak(
+        self,
+        task: str,
+        candidates: list[str],
+        context_text: str = "",
+    ) -> str:
+        """Single-pass fan-out tiebreak over ``0..N-1`` + ``A`` (ASK); fails closed to ``ASK``."""
+        built = _build_tiebreak_prompt(task, candidates, context_text)
+        if built is None:
+            return "ASK"
+        prompt, options = built
+        try:
+            probs = await self._single_token_probs(prompt, options)
+        except Exception:  # noqa: BLE001 - fail closed on local server error
+            return "ASK"
+        return _resolve_tiebreak_probs(
+            probs,
+            len(candidates),
+            threshold=self.threshold,
+            margin=self.margin,
+        )
+
 
 def create_system1(
     mode: str | None = "off",
     *,
     model: str | None = None,
     base_url: str | None = None,
+    adapter_path: str | Path | None = None,
     threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     margin: float = DEFAULT_MARGIN_THRESHOLD,
     client: httpx.AsyncClient | None = None,
@@ -807,7 +1288,12 @@ def create_system1(
     if norm == "lexical":
         return LexicalSystem1Scorer(threshold=threshold, margin=margin)
     if norm == "mlx":
-        return MLXSinglePassScorer(model=model, threshold=threshold, margin=margin)
+        return MLXSinglePassScorer(
+            model=model,
+            adapter_path=adapter_path,
+            threshold=threshold,
+            margin=margin,
+        )
     return OpenAICompatSinglePassScorer(
         model=model, base_url=base_url, threshold=threshold, margin=margin, client=client
     )
