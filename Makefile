@@ -1,4 +1,4 @@
-.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live charts clean
+.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench-dry real-bench-live charts wheel clean
 
 MODEL ?= ultrafast
 FANOUT ?= auto
@@ -8,7 +8,7 @@ LINUX_TEST_FILTER := not (test_bridge_binary_exists_and_executable or test_bridg
 .DEFAULT_GOAL := help
 
 help: ## Show available targets
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 install: ## Sync Python dependencies via uv
 	uv sync
@@ -19,7 +19,7 @@ build-bridge: ## Compile the native macOS Swift bridge (macOS 14+ only)
 lint: ## Run ruff static lint checks
 	uv run ruff check .
 
-test: ## Run the full pytest suite (requires compiled macOS bridge + say)
+test: ## Run the full pytest suite (skips macOS-only bridge binary tests on Linux)
 	uv run pytest -q
 
 test-linux: ## Run all Linux-compatible pytest suites (matches CI linux-qa)
@@ -35,8 +35,18 @@ bench-live: ## Run live Fireworks benchmark (requires FIREWORKS_API_KEY and macO
 	@test -n "$$FIREWORKS_API_KEY" || (echo "Error: FIREWORKS_API_KEY is not set" >&2; exit 2)
 	uv run skydive-lite bench --suite $(BENCH_SUITE) --live --model $(MODEL) --fanout $(FANOUT)
 
+real-bench-dry: ## Run Suite C real-macOS-app dry-run pipeline check (zero OS input)
+	uv run skydive-lite real-bench --dry-run
+
+real-bench-live: ## Run Suite C live real-macOS-app benchmark with HUD overlay (macOS 14+)
+	@test -n "$$FIREWORKS_API_KEY" || (echo "Error: FIREWORKS_API_KEY is not set" >&2; exit 2)
+	uv run skydive-lite real-bench --live --hud --pretty --model $(MODEL) --fanout $(FANOUT)
+
 charts: ## Regenerate benchmark SVG charts from raw JSONL results
 	uv run python -m bench.charts benchmarks/results --out-dir benchmarks/charts
+
+wheel: ## Build distributable wheel (bundles native/macos_bridge.swift)
+	uv build --wheel
 
 clean: ## Remove build artifacts, caches, logs, sockets, and compiled bridge binary
 	rm -rf .pytest_cache .ruff_cache .mypy_cache dist build htmlcov .coverage logs native/macos_bridge

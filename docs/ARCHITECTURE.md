@@ -2,7 +2,7 @@
 
 `skydive-lite` is engineered around one question: **what is the real end-to-end reaction-time and cost speed limit of a macOS computer-use agent running 100% on open-weight models?**
 
-Every subsystem minimizes latency between screen change (`t0`) and safe action execution (`t5`), while preserving hard determinism, privacy, and kill-switch guarantees.
+Every subsystem minimizes latency between screen change (`t0`) and safe action execution (`t5`), while preserving hard determinism, privacy, visual transparency, and kill-switch guarantees.
 
 ---
 
@@ -22,10 +22,11 @@ flowchart TD
     K -->|"K=3"| S3["Staggered K=3 Fan-Out (Shared KV Prefix)"]
     S3 -->|"2-of-3 Quorum / Veto / Tiebreak"| SG["3-Tier Safety Gate"]
     S1 -->|"Incremental Line-by-Line Action"| SG
-    SG -->|"ALLOW"| EXEC["Bridge Exec (Dry-Run Default / Live CGEvent)"]
-    SG -->|"CONFIRM_REQUIRED / BLOCK"| HALT["Abort Stream & Return Safe Status"]
+    SG -->|"ALLOW"| EXEC["Bridge Exec (Dry-Run Default / Live CGEvent + HUD Reticle)"]
+    SG -->|"CONFIRM_REQUIRED / BLOCK"| HALT["Abort Stream, Flash HUD Banner & Return Safe Status"]
     EXEC -->|"Next Action in Stream or New Epoch"| SNAP
     INT["Async Interrupt Watcher (modal_open / App Switch / Esc-Esc)"] -.->|"Cancel Active Stream"| SNAP
+    EXEC -.->|"on_event callback"| TICKER["Live ANSI Six-Clock Ticker (stderr; stdout stays JSON)"]
 ```
 
 ### Epoch & Interruption Mechanics
@@ -35,6 +36,7 @@ flowchart TD
 - **Reactive Interruption:** A concurrent `_watch_interrupt()` task subscribes to the bridge event bus. If `modal_open` flips or the frontmost `(app, bundle_id)` changes mid-generation (for example, an unexpected offline notice pops up in Suite B task `T5`), the orchestrator immediately cancels the active SSE stream, preserves the interrupting frame as `pending_frame`, and starts a fresh epoch.
 - **Pool-Safe Cancellation:** Closing a `PlannerStream` closes only that HTTP/2 stream (`resp.aclose()`), keeping the shared `httpx.AsyncClient` connection pool warm for the next epoch.
 - **Hardware Halt Priority:** Any `{"type": "halt", "reason": "esc_esc"}` event from the bridge preempts both fan-out resolution and action execution immediately.
+- **Structured Lifecycle Hooks (`on_event` & `hud`):** `Orchestrator.__init__` accepts an optional `on_event` callback and `hud: bool = False`. On fastpath matches, action dispatches, safety blocks/confirmations, and halts, the orchestrator emits structured telemetry events (feeding the `--pretty` ANSI terminal ticker on `stderr`) and, when `hud=True`, passes `hud=True` + concise `hud_label` on `exec_action` and emits `hud_banner()` notifications on safety blocks and halts.
 
 ---
 
@@ -124,7 +126,7 @@ All 3 streams share the exact same `[system + user(frame/AX/history/task)]` pref
 
 ---
 
-## 5. Six-Clock Telemetry (`telemetry.py`)
+## 5. Six-Clock Telemetry & Live ANSI Ticker (`telemetry.py`, `cli.py`)
 
 Every action record and task summary record (`level: "task"`) conforms to the six-clock JSONL schema:
 
@@ -135,35 +137,59 @@ Every action record and task summary record (`level: "task"`) conforms to the si
 | `t2_obs_ms` | Observation latency (bridge snapshot / `ScreenCaptureKit` + AX dump) |
 | `t3_net_ms` | HTTP/2 request-to-response-headers network latency to Fireworks |
 | `t4_ttft_ms` | Time to first streamed content token from the Fireworks SSE stream |
-| `t5_action_ms` | **Suite A:** FixtureApp ground-truth `clicked_ts_ns - flash_ts_ns`. **Suite B:** cumulative `t1_asr_ms + t2_obs_ms + t4_ttft_ms + median(exec_ms)` |
+| `t5_action_ms` | **Suite A:** FixtureApp ground-truth `clicked_ts_ns - flash_ts_ns`. **Suite B/C:** cumulative `t1_asr_ms + t2_obs_ms + t4_ttft_ms + median(exec_ms)` |
 | `t6_feedback_ms` | Post-action visual/AX feedback delta when measured |
 | `t7_done_ms` | Total end-to-end wall-clock duration until task completion or terminal halt |
 
 Every record also logs `model_requested`, `model_served`, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `cost_usd`, `tier`, `fanout_k`, `grammar_mode`, `malformed_count`, `passed`, `safety_ok`, and `error`.
 
+### Live ANSI Six-Clock Terminal Ticker (`--pretty`)
+
+`cli.py` renders a zero-dependency live ANSI ticker (`format_ansi_ticker(event)`) to **`sys.stderr`** whenever `--pretty` is passed (or `sys.stderr.isatty()` and `--no-pretty` is not passed), respecting `NO_COLOR`. **`sys.stdout` always remains strict, machine-parseable JSON** so scripts and pipelines can pipe command output safely even when live progress is visible.
+
 ---
 
-## 6. Native macOS Swift Bridge (`native/macos_bridge.swift` & `bridge_client.py`)
+## 6. Native macOS Swift Bridge, Click-Through HUD & Zero-Gatekeeper Packaging (`native/macos_bridge.swift`, `bridge_client.py`)
 
-`native/macos_bridge.swift` is a single ~650-line Swift file compiled with `swiftc -O` and zero external Swift packages.
+`native/macos_bridge.swift` is a single-file Swift CLI compiled with `swiftc -O` and zero third-party packages.
+
+### Zero-Gatekeeper Wheel Packaging & Auto-Compile
+
+Shipping prebuilt unsigned macOS binaries triggers Apple Gatekeeper quarantine prompts. Instead:
+
+1. `pyproject.toml` force-includes `native/macos_bridge.swift` inside the built wheel at `skydive_lite/_native/macos_bridge.swift`.
+2. `ensure_bridge_binary()` in `bridge_client.py` resolves the binary in order:
+   1. Explicit `SKYDIVE_BRIDGE` environment variable or caller override.
+   2. Repo-local `native/macos_bridge` (if already compiled).
+   3. Content-addressed cache `~/.cache/skydive-lite/macos_bridge-<sha256[:12]>` hashed from the located `macos_bridge.swift` source (repo or wheel `importlib.resources`). On macOS, if the cached binary does not yet exist, it atomically compiles via `swiftc -O` (~2 s) and raises an actionable Xcode Command Line Tools hint if `swiftc` is absent.
 
 ### Transport Protocol
 
-- Runs an `AF_UNIX` (`SOCK_STREAM`) NDJSON server at `--socket <path>` (or prints permission/display diagnostics and exits with `--doctor`).
-- Python's `BridgeClient` spawns or connects to the socket, exposes an async request/response interface (`doctor()`, `snapshot()`, `exec_action()`), and broadcasts unsolicited events (`frame`, `halt`, `error`) to subscribers via `_EventBus`.
-- `MockBridgeClient` provides an identical in-memory async interface for Linux/CI unit tests and `--mock-bridge` CLI runs.
+- Runs an `AF_UNIX` (`SOCK_STREAM`) NDJSON server at `--socket <path>` (using short `/tmp` paths to avoid the 104-byte `sockaddr_un.sun_path` limit) or prints permission/display JSON and exits with `--doctor`.
+- Python's `BridgeClient` spawns or connects to the socket (passing `--hud` when `hud=True`), exposes `doctor()`, `snapshot()`, `exec_action(..., hud=..., hud_label=...)`, and `hud_banner(text, style, duration_ms)`, and broadcasts unsolicited events (`frame`, `halt`, `error`) via `_EventBus`.
+- `MockBridgeClient` provides an identical in-memory async interface (including recording `hud_banner` events) for Linux/CI tests and `--mock-bridge` runs.
 
-### Capture, AX Dump & Redaction Pipeline
+### Click-Through Translucent HUD Overlay (`HudOverlay`) & `SCContentFilter` Self-Exclusion
+
+When `--hud` (or `"hud": true` on an `exec` message, or `{"type": "hud_banner", ...}`) is active:
+
+- **`NSWindow` Configuration:** Borderless full-display click-through overlay (`styleMask: .borderless`, `level: .statusBar`, `ignoresMouseEvents = true`, `isOpaque = false`, `backgroundColor = .clear`, `hasShadow = false`, `collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]`), initialized only outside `--doctor` mode so `--doctor` remains headless-safe.
+- **Coordinate Conversion:** Converts top-left AX / `CGDisplayBounds` coordinates to bottom-left AppKit `NSWindow` coordinates (`appkitY = di.heightPts - (rect.maxY - di.origin.y)`).
+- **Reticles & Status Pills:** Draws a glowing rounded target reticle + floating action badge (`LIVE · CLICK_AX #4` in emerald, `DRY-RUN · ...` in cyan) for ~700 ms, plus top-center status pills for `hud_banner` events and `Esc-Esc` halts (crimson for `block`/`halt`, amber for `vlm`, blue for `info`/`fanout`).
+- **ScreenCaptureKit Self-Exclusion (Zero Feedback Loop):** The overlay intentionally does **not** use `window.sharingType = .none` (which would hide it from QuickTime / Screen Studio screen recordings). Instead, `Capture.start()` builds `SCContentFilter(display: display, excludingWindows: content.windows.filter { $0.owningApplication?.processID == getpid() })`, ensuring external screen recorders capture the glowing HUD cleanly while `skydive-lite`'s own `SCStream` and `SCScreenshotManager` never see it.
+
+### Capture, AX Dump, Pixel Blackout & Kill-Switch
 
 1. **`SCStream` Background Capture:** Captures the main display at ~20 fps (`kCVPixelFormatType_32BGRA`), scaled to fit within `1280×800`.
-2. **16×16 Tile Diff Gating:** Subsamples every 2nd pixel across 16×16 tiles; only encodes and emits a frame when >1.5% of tiles exceed a 1.5% L1 RGB delta. Explicit `{"type": "snapshot"}` requests use `SCScreenshotManager.captureImage`.
-3. **Depth-6 AX Walk:** Queries the frontmost application's focused window via `AXUIElementCopyAttributeValue`, walking up to depth 6 (max 600 visited nodes, max 120 emitted interactive/label elements), normalizing every bounding box to `[0..1000]` display coordinates and detecting `AXModal` / `AXSheet` / `AXDialog`.
-4. **Pixel-Memory Blackout:** Every `AXSecureTextField` screen rect is mapped to pixel coordinates and overwritten with opaque black directly in the BGRA buffer **before** `CGContext.makeImage()` and JPEG encoding (`quality=0.7`). Secure field values are never read.
-5. **Action Dispatch & `Esc-Esc` Kill-Switch:** Executes `CLICK_AX` (using stored `axMap` rects), `DBLCLICK_AX`, `CLICK_XY`, Unicode `TYPE`, `PRESS`, `HOTKEY`, `SCROLL`, `FOCUS`, and `WAIT` via `CGEvent` / `AXUIElement` only when `dry_run=false`, `state.halted=false`, and the frontmost app matches `allow_apps` (if provided). A dedicated `CGEventTap` thread monitors double-Escape within 600 ms to release all modifiers and latch `state.halted=true`.
+2. **16×16 Tile Diff Gating:** Subsamples every 2nd pixel across 16×16 tiles; emits a frame only when >1.5% of tiles exceed a 1.5% L1 RGB delta. Explicit `{"type": "snapshot"}` requests use `SCScreenshotManager.captureImage`.
+3. **Depth-6 AX Walk:** Walks the frontmost window up to depth 6 (max 600 visited nodes, max 120 emitted interactive/label elements), normalizing boxes to `[0..1000]` and detecting `AXModal` / `AXSheet` / `AXDialog`.
+4. **Pixel-Memory Blackout:** Every `AXSecureTextField` rect is overwritten with opaque black directly in the BGRA buffer **before** `CGContext.makeImage()` and JPEG encoding (`quality=0.7`). Secure field values are never read.
+5. **Action Dispatch & `Esc-Esc` Kill-Switch:** Executes `CGEvent` / `AXUIElement` actions only when `dry_run=false`, `state.halted=false`, and the frontmost app matches `allow_apps`. A dedicated `CGEventTap` thread monitors double-Escape within 600 ms to release all 8 modifier keycodes, latch `state.halted=true`, flash the HUD halt pill, and emit `{"type": "halt", "reason": "esc_esc"}`.
 
 ---
 
-## 7. Zero-Model FastPath & Local ASR (`fastpath.py`, `asr.py`)
+## 7. Zero-Model FastPath, Local ASR & Suite C Real-App Harness (`fastpath.py`, `asr.py`, `bench/real_apps.py`)
 
 - **FastPath (`fastpath.py`):** Deterministic regex/dictionary matcher (<25 ms, typically <1 ms) intercepting zero-ambiguity local commands (`stop`/`halt`/`cancel`/`abort`, `undo`, `copy`, `paste`, `back`, `scroll up|down [N]`, and safe `focus <AppName>`) before any network call. FastPath actions still pass through `SafetyGate`.
-- **Local ASR (`asr.py`):** Invokes local open-weight `whisper.cpp` (`whisper-cli`) against a local `ggml-*.bin` model (`WHISPER_MODEL` or `~/.cache/whisper/`). When `whisper-cli` or a local model is absent (such as on headless CI runners), it falls back cleanly to a deterministic filename-keyed stub for the committed `T8` fixture and discloses the exact backend (`whisper_cpp` vs. `stub`) in `skydive-lite doctor`.
+- **Local ASR (`asr.py`):** Invokes local open-weight `whisper.cpp` (`whisper-cli`) against a local `ggml-*.bin` model (`WHISPER_MODEL` or `~/.cache/whisper/`), falling back cleanly to a deterministic filename-keyed stub when unavailable and disclosing the backend in `skydive-lite doctor`.
+- **Suite C Real-App Harness (`bench/real_apps.py` + `bench/real_web_fixture.py`):** Drives real built-in macOS apps (`Calculator`, `TextEdit`, `Notes`, `Safari`, `Finder`) through the identical `Orchestrator`, `SafetyGate`, `BridgeClient`, and six-clock JSONL telemetry stack, pairing strict `allow_apps` isolation with external ground-truth verifiers.
