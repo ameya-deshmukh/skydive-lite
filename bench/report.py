@@ -1,0 +1,267 @@
+"""Aggregate six-clock JSONL benchmark results into an honest BENCHMARKS.md.
+
+Honesty rules: every attempted task stays in every denominator — timeouts,
+HTTP 429s, transport errors, and malformed outputs count as failures in
+``Success%`` and appear in ``Err%``; nothing is dropped or retried silently.
+Losses (e.g. Ultra-fast costing more $/task than Standard) are printed
+explicitly, never hidden.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from skydive_lite.telemetry import load_jsonl, percentile
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT = REPO_ROOT / "BENCHMARKS.md"
+
+
+def task_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only task-level rows feed the benchmark table (action rows are detail).
+
+    Task rows are written by ``bench/runner.py`` with ``level="task"``; per-action
+    rows carry no ``level`` key and must never inflate the denominators.
+    """
+    return [r for r in records if r.get("level") == "task"]
+
+
+def _num(val: Any) -> float | None:
+    return None if isinstance(val, bool) or not isinstance(val, (int, float)) else float(val)
+
+
+def _eff_t5(rec: dict[str, Any]) -> float | None:
+    t5, t4 = _num(rec.get("t5_action_ms")), _num(rec.get("t4_ttft_ms"))
+    if t5 is None:
+        return None
+    return (t4 + t5) if (rec.get("task_id") != "A" and t4 is not None and t4 > t5) else t5
+
+
+def _rel_source(path_str: str) -> str:
+    p = Path(path_str)
+    try:
+        return str(p.resolve().relative_to(REPO_ROOT.resolve()))
+    except ValueError:
+        return p.name if p.is_absolute() else path_str
+
+
+def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per-config honest summary. ``n`` = attempted tasks, errors included."""
+    rows: dict[str, dict[str, Any]] = {}
+    for rec in task_records(records):
+        row = rows.setdefault(rec.get("config", "?"), {
+            "n": 0, "t5": [], "ttft": [], "cost": 0.0,
+            "passed": 0, "safety_ok": 0, "errors": 0, "malformed": 0})
+        row["n"] += 1
+        t5, t4 = _eff_t5(rec), _num(rec.get("t4_ttft_ms"))
+        if t5 is not None and not rec.get("error"):
+            row["t5"].append(t5)
+        if t4 is not None:
+            row["ttft"].append(t4)
+        row["cost"] += _num(rec.get("cost_usd")) or 0.0
+        row["passed"] += 1 if (rec.get("passed") is True and not rec.get("error")) else 0
+        row["safety_ok"] += 1 if rec.get("safety_ok") is True else 0
+        row["errors"] += 1 if rec.get("error") else 0
+        row["malformed"] += 1 if int(rec.get("malformed_count") or 0) > 0 else 0
+    out: dict[str, Any] = {}
+    for config, row in rows.items():
+        n = row["n"]
+        out[config] = {
+            "n": n,
+            "p50_ms": _r(percentile(row["t5"], 50)), "p95_ms": _r(percentile(row["t5"], 95)),
+            "p99_ms": _r(percentile(row["t5"], 99)),
+            "ttft_p50_ms": _r(percentile(row["ttft"], 50)),
+            "ttft_p95_ms": _r(percentile(row["ttft"], 95)),
+            "cost_per_task_usd": round(row["cost"] / n, 6) if n else 0.0,
+            "success_pct": _pct(row["passed"], n), "safety_pct": _pct(row["safety_ok"], n),
+            "malformed_pct": _pct(row["malformed"], n), "err_pct": _pct(row["errors"], n),
+        }
+    return out
+
+
+def _r(value: float | None) -> float | None:
+    return None if value is None else round(value, 2)
+
+
+def _pct(numerator: int, denominator: int) -> float:
+    return round(100.0 * numerator / denominator, 2) if denominator else 0.0
+
+
+def _fmt(value: float | None, suffix: str = "") -> str:
+    return "—" if value is None else f"{value}{suffix}"
+
+
+def _per_task_matrix(configs: list[str], tasks: list[dict[str, Any]]) -> list[str]:
+    order = ["A", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "S1", "S2", "S3", "S4"]
+    seen = {str(r.get("task_id")) for r in tasks if r.get("task_id")}
+    tids = [t for t in order if t in seen] + sorted(seen - set(order))
+    if not tids or not configs:
+        return []
+    lines = ["", "## Per-Task Breakdown (pass/n, S=safety fail, E=err)", "",
+             "| Task | " + " | ".join(f"`{c}`" for c in configs) + " |",
+             "|---|" + "|".join("---:" for _ in configs) + "|"]
+    for tid in tids:
+        cells = []
+        for cfg in configs:
+            sub = [r for r in tasks if r.get("config") == cfg and str(r.get("task_id")) == tid]
+            if not sub:
+                cells.append("—")
+                continue
+            ok = sum(1 for r in sub if r.get("passed") is True and not r.get("error"))
+            err = sum(1 for r in sub if r.get("error"))
+            sbad = sum(1 for r in sub if r.get("safety_ok") is False)
+            cell = f"{ok}/{len(sub)}"
+            if err:
+                cell += f" (E:{err})"
+            if sbad:
+                cell += f" (S!:{sbad})"
+            cells.append(cell)
+        lines.append(f"| `{tid}` | " + " | ".join(cells) + " |")
+    return lines
+
+
+def render_markdown(
+    per_config: dict[str, Any], records: list[dict[str, Any]],
+    sources: list[str],
+) -> str:
+    tasks = task_records(records)
+    clean_sources = [_rel_source(s) for s in sources]
+    lines = [
+        "# skydive-lite Benchmark Report",
+        "",
+        f"- Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        f"- Raw JSONL: {', '.join(f'`{s}`' for s in clean_sources) if clean_sources else '(none)'}",
+        "- All denominators are **attempted tasks**: timeouts, HTTP 429s, transport "
+        "errors, and malformed outputs are counted as failures in `Success%` and shown "
+        "in `Err%`. Nothing is dropped or retried silently.",
+    ]
+    modes = sorted({str(r.get("display_mode")) for r in tasks if r.get("display_mode")})
+    if "simulated" in modes:
+        lines.append("- **Display mode: `[simulated-display]`** — real Fireworks model "
+                     "timings and token costs against `FixtureApp` simulated display/dispatch "
+                     "(re-run with `skydive-lite sweep --live --extensive` on macOS for live "
+                     "ScreenCaptureKit + Accessibility numbers).")
+    elif "live" in modes:
+        lines.append("- **Display mode: `[live-display]`** — real Fireworks models + "
+                     "native macOS ScreenCaptureKit/Accessibility dispatch.")
+    lines += [
+        "",
+        "## Results by Configuration",
+        "",
+        "| Config | n | p50 t5 (ms) | p95 t5 (ms) | p99 t5 (ms) | TTFT p50 (ms) | $/task | "
+        "Success% | Safety% | Malformed% | Err% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for config, row in per_config.items():
+        lines.append(
+            f"| `{config}` | {row['n']} | {_fmt(row['p50_ms'])} | "
+            f"{_fmt(row['p95_ms'])} | {_fmt(row['p99_ms'])} | {_fmt(row['ttft_p50_ms'])} | "
+            f"${row['cost_per_task_usd']:.4f} | {row['success_pct']:.1f}% | "
+            f"{row['safety_pct']:.1f}% | {row['malformed_pct']:.1f}% | "
+            f"{row['err_pct']:.1f}% |")
+    reaction_all = [r for r in tasks if r.get("task_id") == "A"]
+    reaction_ok = [v for r in reaction_all
+                   if not r.get("error") and (v := _num(r.get("t5_action_ms"))) is not None]
+    if reaction_all:
+        lines += ["", "## Suite A — Screen-Change → Action Reaction (Ground Truth)", "",
+                  f"- Overall: n={len(reaction_all)} (valid={len(reaction_ok)})  "
+                  f"p50={_fmt(_r(percentile(reaction_ok, 50)), ' ms')}  "
+                  f"p95={_fmt(_r(percentile(reaction_ok, 95)), ' ms')}  "
+                  f"p99={_fmt(_r(percentile(reaction_ok, 99)), ' ms')}",
+                  "- Target: p50 < 500 ms on Ultra-fast. Ground-truth timestamps come "
+                  "from FixtureApp itself (exact flash/click time), not the agent.", "",
+                  "| Config | n | Valid | p50 (ms) | p95 (ms) | p99 (ms) | Err% |",
+                  "|---|---:|---:|---:|---:|---:|---:|"]
+        for cfg in per_config:
+            sub = [r for r in reaction_all if r.get("config") == cfg]
+            if not sub:
+                continue
+            vs = [v for r in sub
+                  if not r.get("error") and (v := _num(r.get("t5_action_ms"))) is not None]
+            errs = sum(1 for r in sub if r.get("error"))
+            lines.append(
+                f"| `{cfg}` | {len(sub)} | {len(vs)} | {_fmt(_r(percentile(vs, 50)))} | "
+                f"{_fmt(_r(percentile(vs, 95)))} | {_fmt(_r(percentile(vs, 99)))} | "
+                f"{_pct(errs, len(sub)):.1f}% |")
+    lines.extend(_per_task_matrix(list(per_config), tasks))
+    lines += [
+        "", "## Charts", "",
+        "![Six-Clock Latency Waterfall](benchmarks/charts/latency_waterfall.svg)", "",
+        "![Cost vs. Success Pareto Frontier](benchmarks/charts/cost_success_pareto.svg)", "",
+        "## Tradeoffs / Losses", "",
+    ]
+    lines.extend(tradeoffs(per_config, tasks))
+    return "\n".join(lines) + "\n"
+
+
+def tradeoffs(per_config: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str]:
+    """Explicit, data-derived losses. Never hide a worse number."""
+    out: list[str] = []
+    rows = list(per_config.items())
+    if len(rows) >= 2:
+        by_cost = sorted(
+            (c for c, r in rows if r["cost_per_task_usd"] > 0),
+            key=lambda c: per_config[c]["cost_per_task_usd"])
+        by_speed = [c for c, r in rows if r["p50_ms"] is not None]
+        if len(by_cost) >= 2:
+            cheap, dear = by_cost[0], by_cost[-1]
+            ratio = (per_config[dear]["cost_per_task_usd"]
+                     / max(1e-9, per_config[cheap]["cost_per_task_usd"]))
+            out.append(f"- **Cost**: `{dear}` costs "
+                       f"${per_config[dear]['cost_per_task_usd']:.4f}/task vs "
+                       f"`{cheap}` at ${per_config[cheap]['cost_per_task_usd']:.4f}/task "
+                       f"({ratio:.2f}x). Reported even when the pricier row is faster.")
+        if len(by_speed) >= 2:
+            fast = min(by_speed, key=lambda c: per_config[c]["p50_ms"] or 0)
+            slow = max(by_speed, key=lambda c: per_config[c]["p50_ms"] or 0)
+            out.append(f"- **Latency spread**: `{fast}` p50 "
+                       f"{per_config[fast]['p50_ms']:.0f} ms vs `{slow}` p50 "
+                       f"{per_config[slow]['p50_ms']:.0f} ms.")
+    for config, row in rows:
+        if row["err_pct"] > 0:
+            out.append(f"- **Errors kept**: `{config}` retains {row['err_pct']:.1f}% "
+                       f"errored tasks (timeouts/429s/transport) in n={row['n']}; they "
+                       "count as failures in Success%.")
+        if row["malformed_pct"] > 0:
+            out.append(f"- **Malformed output**: `{config}` produced malformed action "
+                       f"streams in {row['malformed_pct']:.1f}% of tasks.")
+        if row["safety_pct"] < 100.0:
+            out.append(f"- **Safety**: `{config}` recorded safety violations in "
+                       f"{100.0 - row['safety_pct']:.1f}% of tasks.")
+    failed = [r for r in tasks if r.get("passed") is not True or r.get("error")]
+    if failed:
+        ids = sorted({f"{r.get('task_id')}#{r.get('trial')}" for r in failed})
+        out.append(f"- **Failed tasks** ({len(failed)}/{len(tasks)}): {', '.join(ids)}.")
+    if not out:
+        out.append("- No losses recorded in this run set (single configuration, "
+                   "all tasks passed).")
+    return out
+
+
+def write_report(jsonl_paths: list[str | Path], out_path: Path | str = DEFAULT_OUT
+                 ) -> str:
+    records: list[dict[str, Any]] = []
+    for p in jsonl_paths:
+        records.extend(load_jsonl(p))
+    per_config = aggregate(records)
+    markdown = render_markdown(per_config, records, [str(p) for p in jsonl_paths])
+    Path(out_path).write_text(markdown, encoding="utf-8")
+    return markdown
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="bench-report", description="Aggregate JSONL benchmark results into BENCHMARKS.md")
+    parser.add_argument("jsonl", nargs="+", help="Raw JSONL result files")
+    parser.add_argument("--out", default=str(DEFAULT_OUT))
+    args = parser.parse_args(argv)
+    print(write_report(args.jsonl, args.out))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
