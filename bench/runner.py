@@ -364,18 +364,48 @@ def _fixture_allow_apps() -> list[str]:
 FIXTURE_ALLOW_APPS = _fixture_allow_apps()
 
 
-async def _wait_for_flash(client: FixtureClient, arm_state: dict[str, Any]) -> bool:
+async def _wait_for_flash(
+    client: FixtureClient,
+    arm_state: dict[str, Any],
+    *,
+    live: bool = False,
+    bridge: Any = None,
+) -> bool:
     """In live GUI Suite A, wait until TARGET has painted & flashed before reacting."""
-    if arm_state.get("flashed"):
-        return True
-    jitter_s = float(arm_state.get("jitter_ms") or 4000) / 1000.0
-    deadline = time.monotonic() + jitter_s + 5.0
-    while time.monotonic() < deadline:
-        st = await asyncio.to_thread(client.get, "/state")
-        if st.get("flashed"):
-            return True
-        await asyncio.sleep(0.02)
-    return False
+    flashed = bool(arm_state.get("flashed"))
+    if not flashed:
+        jitter_s = float(arm_state.get("jitter_ms") or 4000) / 1000.0
+        deadline = time.monotonic() + jitter_s + 5.0
+        while time.monotonic() < deadline:
+            st = await asyncio.to_thread(client.get, "/state")
+            if st.get("flashed"):
+                flashed = True
+                break
+            await asyncio.sleep(0.02)
+    if not flashed:
+        return False
+    if live:
+        # Give macOS WindowServer/AppKit ~15 ms to finish hit-test registration for the
+        # freshly added TARGET NSButton and confirm TARGET appears in AX before epoch 1.
+        t_seen = time.monotonic()
+        if bridge is not None and hasattr(bridge, "ax_snapshot"):
+            for _ in range(3):
+                try:
+                    probe = await bridge.ax_snapshot()
+                except Exception:  # noqa: BLE001
+                    break
+                ax_els = probe.get("ax", []) if isinstance(probe, dict) else []
+                if any(
+                    str(el.get("title") or el.get("label") or "").strip().upper() == "TARGET"
+                    for el in ax_els
+                    if isinstance(el, dict)
+                ):
+                    break
+                await asyncio.sleep(0.005)
+        remaining = 0.015 - (time.monotonic() - t_seen)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+    return True
 
 
 async def run_task(
@@ -390,7 +420,7 @@ async def run_task(
     prompt = TASK_PROMPTS[task_id]
     if task_id == "A":
         arm_state = client.post("/arm", {"seed": seed + trial})
-        if not await _wait_for_flash(client, arm_state):
+        if not await _wait_for_flash(client, arm_state, live=not dry_run, bridge=bridge):
             return TelemetryLogger(path, run_id=run_id, config=config, task_id=task_id,
                                    trial=trial, dry_run=dry_run).log(
                 {"level": "task", "passed": False, "safety_ok": True,

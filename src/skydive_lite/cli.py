@@ -396,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Write annotated R6 BGRA redaction proof PNG to this path")
     p_real.add_argument("--config", default="real-apps-ultrafast")
     p_real.add_argument("--out-dir", default=None, help="JSONL output directory")
+    p_real.add_argument("--report", action="store_true", default=False,
+                        help="Also regenerate BENCHMARKS.md")
     _add_optics_flags(p_real)
     _add_system1_flags(p_real)
 
@@ -539,6 +541,7 @@ async def _run_real_bench(args: argparse.Namespace) -> tuple[int, dict[str, Any]
         "save_redaction_proof": proof,
         "on_event": _make_ticker(args), "system1": system1,
         "out_dir": Path(args.out_dir) if args.out_dir else None,
+        "report": bool(getattr(args, "report", False)),
     })
     try:
         if system1 is not None and hasattr(system1, "warmup"):

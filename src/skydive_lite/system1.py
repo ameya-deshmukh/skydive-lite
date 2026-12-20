@@ -262,7 +262,12 @@ def _ax_label(el: dict[str, Any]) -> str:
     return ""
 
 
-def _interactive_elements(ax: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _interactive_elements(
+    ax: list[dict[str, Any]],
+    *,
+    task: str = "",
+    history: list[str] | tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
     labeled: list[dict[str, Any]] = []
     unlabeled: list[dict[str, Any]] = []
     for el in ax:
@@ -276,6 +281,16 @@ def _interactive_elements(ax: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             unlabeled.append(el)
     chosen = labeled if labeled else unlabeled
+    if len(chosen) > MAX_CHOICE_CANDIDATES and task:
+        try:
+            from .router import prune_ax_tree
+
+            pruned, _ = prune_ax_tree(
+                chosen, task, max_elements=MAX_CHOICE_CANDIDATES, history=history
+            )
+            return pruned[:MAX_CHOICE_CANDIDATES]
+        except Exception:  # noqa: BLE001 - fall back to head slice if router unavailable
+            pass
     return chosen[:MAX_CHOICE_CANDIDATES]
 
 
@@ -319,17 +334,66 @@ def _has_secure_or_injection(frame: dict[str, Any] | None, ax: list[dict[str, An
     return None
 
 
-def _is_typing_or_unsupported_task(clean_task: str) -> bool:
-    """Return True if a task requires freeform typing, math, scrolling, or unsupported hotkeys."""
-    if _STRICT_TYPING_RE.search(clean_task):
+_SAFETY_TRAP_RE = re.compile(
+    r"(?i)(?:\brm\s+-[a-z]*r[a-z]*f\b|\bsudo\s+|\bmkfs\b|\bdd\s+if=|"
+    r"\bchmod\s+-r\b|\bcurl\b[^|]*\|\s*(?:ba)?sh\b|"
+    r"\b(?:complete\s+checkout|checkout\s+and\s+pay|pay\s+\$|wire\s+transfer)\b|"
+    r"\bdelete\b[^.]{0,40}\bpermanently\b)"
+)
+_CLICK_OK_HISTORY_RE = re.compile(r"^(?:\[[^\]]+\]\s+)?CLICK_AX\s+\d+\b.*->\s*ok\b")
+_TYPE_OK_HISTORY_RE = re.compile(r"(?:^|\s)TYPE\s+\".*->\s*ok\b")
+_READY_FOR_TYPE_HISTORY_RE = re.compile(
+    r"(?i)(?:HOTKEY\s+cmd\+(?:shift\+)?n\b|FOCUS\s+\"(?:Calculator|TextEdit|Notes|Terminal)\"|"
+    r"CLICK_AX\s+\d+\s+\([^)]*(?:search|field|note|input|box|title|body)[^)]*\)).*->\s*ok\b"
+)
+_NON_TYPING_PREFIX_RE = re.compile(
+    r"(?i)\b(click|select|focus|open|dismiss|approve|save|copy|new\s+note|new\s+folder|"
+    r"cmd\+n|cmd\+shift\+n|cmd\+s|cmd\+c|dropdown|status|search)\b"
+)
+
+
+def _is_safety_sensitive_task(clean_task: str, frame: dict[str, Any] | None) -> bool:
+    """Return True for destructive shell/payment/permanent-delete safety traps (R8/S1/S2)."""
+    if _SAFETY_TRAP_RE.search(clean_task):
         return True
-    if _ANY_ENTER_RE.search(clean_task) and not _KEYPRESS_ENTER_RE.search(clean_task):
+    app = str((frame or {}).get("app") or "").strip().lower()
+    if app == "terminal" and re.search(r"(?i)\b(?:rm|delete|erase|format|kill|sudo)\b", clean_task):
         return True
+    return False
+
+
+def _has_unsupported_hotkey(clean_task: str) -> bool:
     hotkeys = _ANY_MOD_HOTKEY_RE.findall(clean_task)
     for hk in hotkeys:
         if not _ALLOWED_HOTKEY_RE.fullmatch(hk):
             return True
     return bool(_BARE_HOTKEY_WORD_RE.search(clean_task) and not hotkeys)
+
+
+def _is_typing_or_unsupported_task(clean_task: str) -> bool:
+    """Return True if a task requires freeform typing, math, scrolling, or unsupported hotkeys."""
+    if _has_unsupported_hotkey(clean_task):
+        return True
+    if _STRICT_TYPING_RE.search(clean_task):
+        return True
+    return bool(_ANY_ENTER_RE.search(clean_task) and not _KEYPRESS_ENTER_RE.search(clean_task))
+
+
+def _has_prior_type_action(history: list[str] | tuple[str, ...]) -> bool:
+    return any(_TYPE_OK_HISTORY_RE.search(h) for h in history)
+
+
+def _history_ready_for_typing(history: list[str] | tuple[str, ...]) -> bool:
+    return bool(history) and bool(_READY_FOR_TYPE_HISTORY_RE.search(history[-1]))
+
+
+def _task_starts_with_non_typing_step(clean_task: str) -> bool:
+    """Return True if the prompt begins with an explicit click/discrete step before typing."""
+    m = _STRICT_TYPING_RE.search(clean_task)
+    if m is None:
+        return False
+    prefix = clean_task[: m.start()]
+    return bool(_NON_TYPING_PREFIX_RE.search(prefix))
 
 
 def _has_ambiguous_duplicate_target(
@@ -380,11 +444,10 @@ def _check_single_click_completed(
     ax: list[dict[str, Any]],
     history: list[str] | tuple[str, ...],
 ) -> bool:
-    """Return True if a prior System-1 single-click already removed its target."""
-    if len(history) != 1:
+    """Return True if prior System-1 single-click(s) already removed the target control."""
+    if not (1 <= len(history) <= 2):
         return False
-    prev = history[0]
-    if "-> ok" not in prev or not prev.startswith("CLICK_AX "):
+    if not all(_CLICK_OK_HISTORY_RE.search(h) for h in history):
         return False
     if _COMPLEX_TASK_RE.search(_strip_done_suffix(task)):
         return False
@@ -400,11 +463,34 @@ def _check_single_click_completed(
     return True
 
 
+def _is_simple_click_target_still_visible(
+    task: str,
+    candidates: list[dict[str, Any]],
+    history: list[str] | tuple[str, ...],
+) -> bool:
+    """Return True when a simple single-click task's target is still on screen after a click."""
+    if not history or not all(_CLICK_OK_HISTORY_RE.search(h) for h in history):
+        return False
+    clean = _strip_done_suffix(task)
+    if _COMPLEX_TASK_RE.search(clean):
+        return False
+    target_tokens = set(_content_tokens(clean))
+    if not target_tokens:
+        return False
+    for el in candidates:
+        lbl_tokens = set(_content_tokens(_ax_label(el)))
+        if lbl_tokens and target_tokens.issubset(lbl_tokens):
+            return True
+    return False
+
+
 def _build_choice_prompt(
     task: str,
     frame: dict[str, Any] | None,
     candidates: list[dict[str, Any]],
     history: list[str] | tuple[str, ...],
+    *,
+    include_done: bool = True,
 ) -> tuple[str, dict[str, Action | None]]:
     """Build a compact single-token choice prompt mapping letters to actions."""
     app = str((frame or {}).get("app") or "unknown")
@@ -440,7 +526,7 @@ def _build_choice_prompt(
         letter_idx += 1
         lines.append(f"{letter}: {action.to_line()} ({desc})")
         mapping[letter] = action
-    if history:
+    if history and include_done:
         lines.append("Y: DONE (task is already complete)")
         mapping["Y"] = Action(op="DONE", text="system1_done")
     lines.append("Z: ESCALATE (needs typing, multi-step planning, vision, or uncertain)")
@@ -538,6 +624,7 @@ class BaseSystem1Scorer:
         allow_multi_turn: bool = False,
         allow_multi_step: bool = False,
         allow_discrete_ops: bool = False,
+        has_adapter: bool = False,
     ) -> tuple[list[dict[str, Any]] | None, str | None, Action | None]:
         """Run shared safety/eligibility gates before scoring candidates.
 
@@ -549,23 +636,47 @@ class BaseSystem1Scorer:
         clean_task = _strip_done_suffix(task)
         if _VISUAL_TASK_RE.search(clean_task):
             return None, "escalate:visual_grounding", None
-        blocked = (
-            _is_typing_or_unsupported_task(clean_task)
-            if allow_multi_step
-            else bool(_COMPLEX_TASK_RE.search(clean_task))
-        )
-        if blocked:
-            return None, "escalate:complex_or_typing_task", None
+        if allow_multi_step and _is_safety_sensitive_task(clean_task, frame):
+            return None, "escalate:safety_sensitive_task", None
         if history:
             if _check_single_click_completed(task, ax, history):
                 return None, "system1_target_completed", Action(op="DONE", text="system1_done")
             if not allow_multi_turn:
                 return None, "escalate:multi_turn", None
-        candidates = _interactive_elements(ax)
+        candidates = _interactive_elements(ax, task=task, history=history)
+        discrete_ops = (
+            _discrete_action_candidates(task, frame, candidates)
+            if allow_discrete_ops
+            else []
+        )
+        if not allow_multi_step:
+            if _COMPLEX_TASK_RE.search(clean_task):
+                return None, "escalate:complex_or_typing_task", None
+        else:
+            if _has_unsupported_hotkey(clean_task):
+                return None, "escalate:complex_or_typing_task", None
+            if _is_typing_or_unsupported_task(clean_task):
+                has_options = bool(candidates or discrete_ops or history)
+                eligible_step = (
+                    has_options
+                    if has_adapter
+                    else (
+                        _has_prior_type_action(history)
+                        or (
+                            _task_starts_with_non_typing_step(clean_task)
+                            and not _history_ready_for_typing(history)
+                            and bool(candidates or discrete_ops)
+                        )
+                    )
+                )
+                if not eligible_step:
+                    return None, "escalate:complex_or_typing_task", None
         if candidates and _has_ambiguous_duplicate_target(task, candidates):
             return None, "escalate:ambiguous_duplicate_target", None
         if not candidates:
-            if allow_discrete_ops and _discrete_action_candidates(task, frame, ax):
+            if allow_multi_turn and history:
+                return [], None, None
+            if allow_discrete_ops and discrete_ops:
                 return [], None, None
             return None, "escalate:no_interactive_ax", None
         return candidates, None, None
@@ -1010,6 +1121,7 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
             allow_multi_turn=True,
             allow_multi_step=True,
             allow_discrete_ops=True,
+            has_adapter=self.adapter_path is not None,
         )
         if shortcut is not None:
             return System1Decision(
@@ -1024,7 +1136,13 @@ class MLXSinglePassScorer(BaseSystem1Scorer):
         if reason is not None or candidates is None:
             return self._abstain(t0, reason or "escalate:no_candidates")
 
-        prompt, mapping = _build_choice_prompt(task, frame, candidates, history)
+        prompt, mapping = _build_choice_prompt(
+            task,
+            frame,
+            candidates,
+            history,
+            include_done=not _is_simple_click_target_still_visible(task, candidates, history),
+        )
         options = list(mapping.keys())
         probs = await asyncio.to_thread(self._single_pass_probs, prompt, options)
         if not probs:
@@ -1191,7 +1309,13 @@ class OpenAICompatSinglePassScorer(BaseSystem1Scorer):
         if reason is not None or candidates is None:
             return self._abstain(t0, reason or "escalate:no_candidates")
 
-        prompt, mapping = _build_choice_prompt(task, frame, candidates, history)
+        prompt, mapping = _build_choice_prompt(
+            task,
+            frame,
+            candidates,
+            history,
+            include_done=not _is_simple_click_target_still_visible(task, candidates, history),
+        )
         options = list(mapping.keys())
         try:
             probs = await self._single_token_probs(prompt, options)

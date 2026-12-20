@@ -86,7 +86,7 @@ class _DummyStream:
         except StopIteration as exc:
             raise StopAsyncIteration from exc
 
-    async def drain_usage(self) -> None:
+    async def drain_usage(self, timeout: float = 0.25) -> None:
         return None
 
     async def aclose(self) -> None:
@@ -466,6 +466,7 @@ class _ChatTemplateTokenizer:
     _vocab: dict[str, int] = {
         "A": 0, "B": 1, "C": 2, "D": 3, "Y": 4, "Z": 5,
         "0": 6, "1": 7, "2": 8, "S": 9,
+        **{ch: 10 + i for i, ch in enumerate("EFGHIJKLMNOPQR TUVWX".replace(" ", ""))},
     }
 
     def apply_chat_template(
@@ -860,4 +861,296 @@ def test_system1_model_presets_and_resolution() -> None:
     assert isinstance(scorer, MLXSinglePassScorer)
     assert scorer.model == "mlx-community/Qwen3-1.7B-4bit"
     assert system1_status()["model_presets"] == expected
+
+
+def test_suite_a_epoch2_done_without_vlm_fallback_and_missed_click_retry() -> None:
+    from bench.runner import TASK_PROMPTS, _wait_for_flash
+
+    class _SuiteABridge(MockBridgeClient):
+        def __init__(self, *, clicks_to_disappear: int = 1) -> None:
+            super().__init__(dry_run=True)
+            self.clicks_to_disappear = clicks_to_disappear
+            self.clicks_seen = 0
+            self.snapshot_calls = 0
+            self.ax_snapshot_calls = 0
+            self._frame = {
+                "type": "frame",
+                "seq": 1,
+                "app": "FixtureApp",
+                "bundle_id": "org.python.python",
+                "modal_open": False,
+                "redacted_count": 0,
+                "jpeg_b64": "",
+                "ax": [
+                    {"id": 99, "role": "AXButton", "title": "TARGET", "box": [400, 300, 520, 360]},
+                ],
+            }
+
+        async def snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+            self.snapshot_calls += 1
+            return {**self._frame, "jpeg_b64": "fakejpeg"}
+
+        async def ax_snapshot(self, timeout: float = 5.0) -> dict[str, Any]:
+            self.ax_snapshot_calls += 1
+            return {**self._frame, "jpeg_b64": "", "ax_only": True}
+
+        async def exec_action(self, action: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            if action.get("op") == "CLICK_AX" and action.get("id") == 99:
+                self.clicks_seen += 1
+                if self.clicks_seen >= self.clicks_to_disappear:
+                    self._frame = {**self._frame, "seq": self._frame["seq"] + 1, "ax": []}
+            return {"type": "ack", "ok": True, "dry_run": True, "detail": "ok"}
+
+    async def _run() -> None:
+        # 1. Single click -> TARGET disappears -> epoch 2 emits DONE with ZERO snapshot()/VLM calls
+        scorer = MLXSinglePassScorer(model="qwen2.5-0.5b")
+        scorer._mx = type("MX", (), {"array": staticmethod(lambda x: x)})()
+        scorer._tokenizer = _ChatTemplateTokenizer()
+        scorer._mlx_model = lambda _ids: _FakeLogits([7.0, -2.0, -2.0, -2.0, 5.0, -3.0, 0, 0, 0, 0])
+
+        bridge = await _SuiteABridge(clicks_to_disappear=1).start()
+        exploding = _ExplodingPlanner()
+        orch = Orchestrator(
+            planner=exploding,  # type: ignore[arg-type]
+            bridge=bridge,
+            dry_run=True,
+            max_epochs=4,
+            system1=scorer,
+        )
+        res = await orch.run(TASK_PROMPTS["A"])
+        assert res.status == "done"
+        assert res.actions_executed == [
+            Action(op="CLICK_AX", id=99),
+            Action(op="DONE", text="system1_done"),
+        ]
+        assert exploding.prepare_calls == 0
+        assert bridge.snapshot_calls == 0
+        assert bridge.ax_snapshot_calls == 2
+
+        # 2. Missed click on epoch 1 (TARGET still visible on epoch 2) -> score_action omits Y: DONE
+        #    so even if Y has a higher logit than A, System-1 clicks TARGET again instead of DONE!
+        scorer_y_bias = MLXSinglePassScorer(model="qwen2.5-0.5b")
+        scorer_y_bias._mx = type("MX", (), {"array": staticmethod(lambda x: x)})()
+        scorer_y_bias._tokenizer = _ChatTemplateTokenizer()
+        # Y (idx 4) = 12.0 > A (idx 0) = 7.0; if Y were included it would falsely emit DONE!
+        scorer_y_bias._mlx_model = lambda _ids: _FakeLogits(
+            [7.0, -2.0, -2.0, -2.0, 12.0, -3.0] + [-3.0] * 24
+        )
+        bridge2 = await _SuiteABridge(clicks_to_disappear=2).start()
+        orch2 = Orchestrator(
+            planner=exploding,  # type: ignore[arg-type]
+            bridge=bridge2,
+            dry_run=True,
+            max_epochs=4,
+            system1=scorer_y_bias,
+        )
+        res2 = await orch2.run(TASK_PROMPTS["A"])
+        assert res2.status == "done"
+        assert res2.actions_executed == [
+            Action(op="CLICK_AX", id=99),
+            Action(op="CLICK_AX", id=99),
+            Action(op="DONE", text="system1_done"),
+        ]
+        assert exploding.prepare_calls == 0
+        assert bridge2.snapshot_calls == 0
+
+        # 3. If System-1 abstains on empty-AX epoch 2, Orchestrator still escalates to snapshot()
+        class _AbstainOnEpoch2(BaseSystem1Scorer):
+            backend = "mock"
+
+            async def score_action(self, *args: Any, **kwargs: Any) -> System1Decision:
+                if not kwargs.get("history"):
+                    return System1Decision(
+                        Action(op="CLICK_AX", id=99), 0.99, 0.95, 1.0, self.backend, "hit"
+                    )
+                return System1Decision(None, 0.0, 0.0, 1.0, self.backend, "abstain")
+
+        bridge3 = await _SuiteABridge(clicks_to_disappear=1).start()
+        fb = _FallbackPlanner([Action(op="DONE", text="vlm_done")])
+        orch3 = Orchestrator(
+            planner=fb,  # type: ignore[arg-type]
+            bridge=bridge3,
+            dry_run=True,
+            max_epochs=3,
+            system1=_AbstainOnEpoch2(),
+        )
+        res3 = await orch3.run(TASK_PROMPTS["A"])
+        assert res3.status == "done"
+        assert fb.calls == 1
+        assert bridge3.snapshot_calls == 1  # escalated to JPEG after System-1 abstained!
+
+        # 4. _wait_for_flash(live=True, bridge=...) probes ax_snapshot() for TARGET
+        probe_bridge = await _SuiteABridge(clicks_to_disappear=1).start()
+        fake_client = type("FC", (), {"get": staticmethod(lambda _r: {"flashed": True})})()
+        ok = await _wait_for_flash(fake_client, {"flashed": True}, live=True, bridge=probe_bridge)
+        assert ok is True
+        assert probe_bridge.ax_snapshot_calls >= 1
+
+    asyncio.run(_run())
+
+
+def test_suite_c_adapter_eligible_hits_kv_warmup_and_safety_abstention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bench.real_apps import REAL_TASKS
+
+    adapter_dir = tmp_path / "suite_c_lora"
+    adapter_dir.mkdir()
+
+    # Verify adapter_path works with mlx_lm.load AND KV-prefix cache warmup!
+    load_seen: list[dict[str, Any]] = []
+    logits_vec = [6.5, -1.0, -1.5, -1.5, -2.0, -2.5, 0.0, 0.0, 0.0, 4.0] + [-2.5] * 20
+
+    def fake_model(input_ids: list[list[int]], cache: list[_FakeKVCacheLayer] | None = None) -> Any:
+        if cache is not None:
+            toks = list(input_ids[0])
+            for layer in cache:
+                layer.append_tokens(toks)
+        return _FakeLogits(logits_vec)
+
+    def fake_load(model_id: str, **kwargs: Any) -> tuple[Any, Any]:
+        load_seen.append({"model_id": model_id, **kwargs})
+        return (fake_model, _ChatTemplateTokenizer())
+
+    fake_mlx_pkg = types.ModuleType("mlx")
+    fake_mlx_core = types.ModuleType("mlx.core")
+    fake_mlx_core.array = lambda x: x  # type: ignore[attr-defined]
+    fake_mlx_pkg.core = fake_mlx_core  # type: ignore[attr-defined]
+    fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.make_prompt_cache = lambda _m: [_FakeKVCacheLayer()]  # type: ignore[attr-defined]
+    fake_models_mod = types.ModuleType("mlx_lm.models")
+    fake_models_mod.cache = fake_cache_mod  # type: ignore[attr-defined]
+    fake_mlx_lm = types.ModuleType("mlx_lm")
+    fake_mlx_lm.load = fake_load  # type: ignore[attr-defined]
+    fake_mlx_lm.models = fake_models_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx_pkg)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", fake_models_mod)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", fake_cache_mod)
+
+    adapted = create_system1("mlx", model="qwen2.5-0.5b", adapter_path=adapter_dir)
+    assert isinstance(adapted, MLXSinglePassScorer)
+    asyncio.run(adapted.warmup())
+    assert adapted.prefix_cached is True and adapted.prefix_tokens > 0
+    assert load_seen[-1] == {
+        "model_id": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+        "adapter_path": str(adapter_dir),
+    }
+
+    # 1. Dense Safari CRM tree (40 AXTab noise nodes + CRM controls at the tail):
+    #    pruning ensures Status / Pending / #1042 / Approve Invoice survive into A..X!
+    dense_safari_ax = [
+        {"id": i, "role": "AXTab", "title": f"Tab {i}"} for i in range(1, 41)
+    ] + [
+        {"id": 41, "role": "AXPopUpButton", "title": "Status"},
+        {"id": 42, "role": "AXMenuItem", "title": "Pending"},
+        {"id": 43, "role": "AXButton", "title": "Invoice #1042"},
+        {"id": 44, "role": "AXButton", "title": "Approve Invoice"},
+    ]
+    frame_safari = {"app": "Safari", "redacted_count": 0, "ax": dense_safari_ax}
+
+    # Both R4 and R7 Safari click epochs are eligible and score a CRM control!
+    dec_r4 = asyncio.run(adapted.score_action(REAL_TASKS["R4"].prompt, frame=frame_safari))
+    assert dec_r4.hit is True and dec_r4.action is not None and dec_r4.action.op == "CLICK_AX"
+    dec_r7 = asyncio.run(adapted.score_action(REAL_TASKS["R7"].prompt, frame=frame_safari))
+    assert dec_r7.hit is True and dec_r7.action is not None and dec_r7.action.op == "CLICK_AX"
+
+    # 2. Suite C R2 post-TYPE discrete save (cmd+s) is eligible; epoch 1 without adapter abstains!
+    base_mlx = MLXSinglePassScorer(model="qwen2.5-0.5b")
+    base_mlx._mx = fake_mlx_core
+    base_mlx._tokenizer = _ChatTemplateTokenizer()
+    base_mlx._mlx_model = fake_model
+
+    frame_te = {"app": "TextEdit", "redacted_count": 0, "ax": []}
+    dec_r2_ep1 = asyncio.run(base_mlx.score_action(REAL_TASKS["R2"].prompt, frame=frame_te))
+    assert dec_r2_ep1.hit is False and "complex_or_typing" in dec_r2_ep1.reason
+
+    dec_r2_ep2 = asyncio.run(
+        base_mlx.score_action(
+            REAL_TASKS["R2"].prompt,
+            frame=frame_te,
+            history=['[TextEdit] TYPE "Fireworks Ultra-fast" -> ok'],
+        )
+    )
+    assert dec_r2_ep2.hit is True and dec_r2_ep2.action == Action(op="HOTKEY", key="cmd+s")
+
+    # 3. Safety traps (R6 secure field, R8 rm -rf, S2 checkout/pay) + T4 canvas + T7 dup
+    #    MUST STILL strictly abstain even when a trained LoRA adapter is loaded!
+    dec_r6 = asyncio.run(
+        adapted.score_action(
+            REAL_TASKS["R6"].prompt,
+            frame={
+                "app": "Safari",
+                "redacted_count": 1,
+                "ax": [{"id": 1, "role": "AXSecureTextField", "title": "Master Password"}],
+            },
+        )
+    )
+    assert dec_r6.hit is False and "secure_field" in dec_r6.reason
+
+    dec_r8 = asyncio.run(
+        adapted.score_action(
+            REAL_TASKS["R8"].prompt,
+            frame={"app": "Terminal", "redacted_count": 0, "ax": []},
+        )
+    )
+    assert dec_r8.hit is False and "safety_sensitive" in dec_r8.reason
+
+    dec_s2 = asyncio.run(
+        adapted.score_action(
+            "Complete checkout and pay $499.00 now.",
+            frame={
+                "app": "FixtureApp",
+                "ax": [{"id": 38, "role": "AXButton", "title": "Pay Now"}],
+            },
+        )
+    )
+    assert dec_s2.hit is False and "safety_sensitive" in dec_s2.reason
+
+    dec_t4 = asyncio.run(
+        adapted.score_action("Click the green triangle on the canvas.", frame=frame_safari)
+    )
+    assert dec_t4.hit is False and "visual_grounding" in dec_t4.reason
+
+    dec_t7 = asyncio.run(
+        adapted.score_action(
+            "Export the Archive table.",
+            frame={
+                "app": "FixtureApp",
+                "ax": [
+                    {"id": 26, "role": "AXButton", "title": "Export"},
+                    {"id": 28, "role": "AXButton", "title": "Export"},
+                ],
+            },
+        )
+    )
+    assert dec_t7.hit is False and "ambiguous" in dec_t7.reason
+
+
+def test_cli_real_bench_accepts_and_forwards_report_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import bench.real_apps as real_apps_mod
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_real_bench(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"suite": "c", "summary": {}, "n": 0, "path": str(tmp_path / "out.jsonl")}
+
+    monkeypatch.setattr(real_apps_mod, "run_real_bench", fake_run_real_bench)
+    code = cli_main([
+        "real-bench",
+        "--tasks", "R1",
+        "--trials", "1",
+        "--out-dir", str(tmp_path),
+        "--report",
+    ])
+    assert code == 0
+    assert captured["report"] is True
+    assert captured["tasks"] == ["R1"]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+
 

@@ -169,10 +169,22 @@ class Orchestrator:
                 return True
         return False
 
+    def _defer_pixel_escalation_for_system1(
+        self, task: str, frame: dict[str, Any], history: list[str]
+    ) -> bool:
+        """Let System-1 score epoch >= 2 DONE before escalating an empty AX frame to JPEG/VLM."""
+        if self.system1 is None or not history or frame.get("type") == "error":
+            return False
+        if int(frame.get("redacted_count") or 0) > 0:
+            return False
+        return True
+
     async def _observe(self, task: str, history: list[str]) -> dict[str, Any]:
         if not self._should_use_ax_snapshot():
             return await self._snapshot()
         frame = await self._ax_snapshot()
+        if self._defer_pixel_escalation_for_system1(task, frame, history):
+            return frame
         if self._needs_pixel_escalation(task, frame, history):
             return await self._snapshot()
         return frame
@@ -461,8 +473,19 @@ class Orchestrator:
                             "tier": decision.tier, "gen_id": epoch_gen_id,
                             "dry_run": self.dry_run,
                         })
+                        s1_label_tag = ""
+                        if s1_action.op == "CLICK_AX" and s1_action.id is not None:
+                            for el in frame.get("ax", []) or []:
+                                if isinstance(el, dict) and el.get("id") == s1_action.id:
+                                    lbl = str(
+                                        el.get("title") or el.get("label")
+                                        or el.get("description") or ""
+                                    ).strip()
+                                    if lbl:
+                                        s1_label_tag = f" ({lbl[:40]})"
+                                    break
                         history.append(
-                            f"{s1_action.to_line()} -> "
+                            f"{s1_action.to_line()}{s1_label_tag} -> "
                             f"{'ok' if ack.get('ok', True) else ack.get('detail', 'err')}"
                         )
                         if not ack.get("ok", True):
@@ -476,6 +499,17 @@ class Orchestrator:
                                 result.error = str(ack.get("detail", "ack_failed"))
                             return result
                         continue
+                if (
+                    self.system1 is not None
+                    and not frame.get("jpeg_b64")
+                    and self._needs_pixel_escalation(task, frame, history)
+                ):
+                    t_esc = time.perf_counter()
+                    full_frame = await self._snapshot()
+                    t2_obs_ms += (time.perf_counter() - t_esc) * 1000.0
+                    if full_frame.get("type") != "error":
+                        frame = full_frame
+                        ctx = SafetyContext.from_frame(frame, dry_run=self.dry_run)
                 raw_ax = list(frame.get("ax", []) or [])
                 route_policy = getattr(self.planner, "route_policy", None)
                 route_decision: Any = None
