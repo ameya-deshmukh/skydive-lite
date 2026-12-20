@@ -1,4 +1,4 @@
-.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench-dry real-bench-live charts wheel clean
+.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench real-bench-dry real-bench-live voice-dry charts dashboard wheel clean
 
 MODEL ?= ultrafast
 FANOUT ?= auto
@@ -35,15 +35,24 @@ bench-live: ## Run live Fireworks benchmark (requires FIREWORKS_API_KEY and macO
 	@test -n "$$FIREWORKS_API_KEY" || (echo "Error: FIREWORKS_API_KEY is not set" >&2; exit 2)
 	uv run skydive-lite bench --suite $(BENCH_SUITE) --live --model $(MODEL) --fanout $(FANOUT)
 
+real-bench: ## Run Suite C real-macOS-app dry-run check across R1-R10 (zero OS input)
+	uv run skydive-lite real-bench --dry-run --pretty
+
 real-bench-dry: ## Run Suite C real-macOS-app dry-run pipeline check (zero OS input)
 	uv run skydive-lite real-bench --dry-run
 
-real-bench-live: ## Run Suite C live real-macOS-app benchmark with HUD overlay (macOS 14+)
+real-bench-live: ## Run Suite C live real-macOS-app benchmark (R1-R10) with HUD overlay (macOS 14+)
 	@test -n "$$FIREWORKS_API_KEY" || (echo "Error: FIREWORKS_API_KEY is not set" >&2; exit 2)
-	uv run skydive-lite real-bench --live --hud --pretty --model $(MODEL) --fanout $(FANOUT)
+	uv run skydive-lite real-bench --live --hud --pretty --model $(MODEL) --fanout $(FANOUT) --save-redaction-proof docs/assets/vault_redaction_proof.png
+
+voice-dry: ## Run local voice-to-action CLI dry-run smoke test via mock bridge
+	uv run skydive-lite voice --wav bench/fixtures/t8_dark_mode.wav --dry-run --mock-bridge --pretty
 
 charts: ## Regenerate benchmark SVG charts from raw JSONL results
 	uv run python -m bench.charts benchmarks/results --out-dir benchmarks/charts
+
+dashboard: ## Regenerate interactive single-file benchmark dashboard at docs/index.html
+	uv run python -m bench.dashboard benchmarks/results --out docs/index.html
 
 wheel: ## Build distributable wheel (bundles native/macos_bridge.swift)
 	uv build --wheel

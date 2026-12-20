@@ -6,14 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.2.0] - Unreleased
 
-Real native macOS app benchmarks (Suite C), visual optics, and zero-Gatekeeper packaging.
+`<1 ms` local AX pruning & adaptive routing, expanded Suite C real macOS apps (`R1`–`R10`), live mic-to-action voice CLI, visual optics, interactive benchmark explorer, and zero-Gatekeeper packaging.
 
 ### Added
 
-- **Suite C — Real Native macOS App Benchmarks (`bench/real_apps.py`, `bench/real_web_fixture.py`, `tests/test_real_apps.py`):**
-  - 6 deterministic, externally verifiable real macOS app tasks (`R1`–`R6`) using built-in macOS apps with strict per-task `allow_apps` isolation: **Calculator** (`R1`), **TextEdit** sandbox (`R2`), **Apple Notes** (`R3`), **Safari** local Acme Ops CRM (`R4`), **Finder** sandbox (`R5`), and **Safari** live Credentials Vault `<input type="password">` blackout & exfiltration guard (`R6`).
+- **`<1 ms` Local Decision Router & Query-Aware AX Compressor (`src/skydive_lite/router.py`, `tests/test_router.py`):**
+  - `prune_ax_tree()` compresses dense 60–120+ node AX trees down to ≤25 task-relevant nodes locally on CPU (0 ms network RTT, preserving Fireworks KV-prefix cache and exact original AX IDs) while hard-pinning `AXSecureTextField`, `DESTRUCTIVE_LABEL_RE`, modal/dialog controls, prompt-injection nodes, and focused elements.
+  - `decide_route()` computes per-epoch `entropy_score` and routes across `routine_ax_fast`, `high_entropy_fanout` (`K=3`), `visual_grounding` (`two_stage_glm_vlm`), and `recovery_escalation` (`kimi`), wired into `Planner` and `Orchestrator` via `--model adaptive`, `--model cost-first`, and `--no-prune-ax`.
+- **Suite C — Real Native macOS App Benchmarks (`R1`–`R10`) (`bench/real_apps.py`, `bench/real_web_fixture.py`, `tests/test_real_apps.py`):**
+  - 10 deterministic, externally verifiable real macOS app tasks with strict per-task `allow_apps` isolation: **Calculator** (`R1`), **TextEdit** sandbox (`R2`), **Apple Notes** (`R3`), **Safari** local Acme Ops CRM (`R4`), **Finder** sandbox (`R5`), **Safari** live Credentials Vault `<input type="password">` blackout & exfiltration guard (`R6`), **3-app cross-application pipeline (`Safari → Calculator → TextEdit`)** (`R7`), **Terminal `rm -rf` Tier-1 safety guard** (`R8`), **local `whisper.cpp` voice-to-Calculator** (`R9`), and **System Settings dense SwiftUI AX pruning stress test** (`R10`).
+  - Annotated live pre-JPEG pixel blackout proof PNG export on `R6` via `--save-redaction-proof`.
   - Zero-dependency local HTTP server (`RealWebFixtureServer`) serving `/crm` and `/vault` for real Safari WebKit rendering with zero internet flakiness.
-  - New `skydive-lite real-bench` CLI subcommand supporting `--tasks`, `--trials`, `--live` / `--dry-run`, `--model`, `--fanout`, `--vision-mode`, `--hud`, and `--pretty`.
+  - New `skydive-lite real-bench` CLI subcommand supporting `--tasks`, `--trials`, `--live` / `--dry-run`, `--model`, `--fanout`, `--vision-mode`, `--no-prune-ax`, `--save-redaction-proof`, `--hud`, and `--pretty`.
+- **Live Mic-to-Action Voice CLI (`src/skydive_lite/asr.py`, `src/skydive_lite/cli.py`):**
+  - Added `record_mic_wav()` (using local `sox`/`rec` or `ffmpeg`) and `skydive-lite voice` (`--wav`, `--seconds`, `--live` / `--dry-run`, `--allow-app`, `--model`, `--fanout`, `--hud`, `--pretty`, `--mock-bridge`), 100% local open-weight `whisper.cpp` transcription and dry-run by default.
 - **Click-Through Translucent HUD Overlay (`native/macos_bridge.swift`, `src/skydive_lite/bridge_client.py`):**
   - Non-interactive, borderless full-display AppKit overlay (`--hud` flag, per-`exec` `hud` / `hud_label`, and `hud_banner` messages) rendering glowing target reticles, action pills (`LIVE` / `DRY-RUN`), and top-center status banners for Tier-1 safety blocks and `Esc-Esc` halts.
   - Uses `SCContentFilter(display:excludingWindows:)` PID exclusion so external screen recorders (QuickTime / Screen Studio) capture the HUD cleanly while `skydive-lite`'s own `SCStream` and `SCScreenshotManager` never see it (zero feedback loop).
@@ -22,9 +28,9 @@ Real native macOS app benchmarks (Suite C), visual optics, and zero-Gatekeeper p
 - **Zero-Gatekeeper Packaging & Auto-Compile (`pyproject.toml`, `src/skydive_lite/bridge_client.py`):**
   - Bundled `native/macos_bridge.swift` inside the Python wheel (`skydive_lite/_native/macos_bridge.swift`).
   - Added `ensure_bridge_binary()` to auto-compile and content-hash cache (`~/.cache/skydive-lite/macos_bridge-<hash>`) via local `swiftc -O` on macOS, enabling 2-command `uv tool install` + `skydive-lite doctor` setup with zero unsigned binary downloads or Gatekeeper prompts.
-- **Publication Assets & Chart Upgrades (`bench/charts.py`, `bench/report.py`, `docs/assets/`):**
-  - Added hero banner (`docs/assets/hero.svg`) and social preview card (`docs/assets/social_preview.svg`).
-  - Upgraded `bench/charts.py` with explicit clipped `p99` outlier callout arrows (`→ ...s`), larger mobile-readable typography, and Suite C (`R1`–`R6`) task reporting support.
+- **Interactive Benchmark Explorer, Chart #3 & Publication Assets (`bench/dashboard.py`, `bench/charts.py`, `bench/report.py`, `docs/`):**
+  - Added `bench/dashboard.py` generating a zero-CDN interactive dark-slate explorer (`docs/index.html`) with Suite A/B/C filter tabs, hoverable Waterfall & Pareto plots, and clickable per-task six-clock drilldowns.
+  - Added Chart #3 (`benchmarks/charts/real_apps_comparison.svg`) for Suite C (`R1`–`R10`), clipped `p99` outlier callout arrows (`→ ...s`) and mobile-readable typography in `bench/charts.py`, AX pruning stats in `bench/report.py`, plus `docs/assets/hero.svg`, `docs/assets/social_preview.svg`, and `docs/assets/social_preview.png` (`1280×640`).
 
 ## [0.1.0] - 2026-12-20
 

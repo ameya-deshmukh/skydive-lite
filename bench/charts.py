@@ -16,8 +16,14 @@ CONFIG_ORDER = (
     "deepseek-standard-fan1", "deepseek-ultrafast-fan1", "deepseek-ultrafast-fan3",
     "deepseek-ultrafast-vlm2stage", "deepseek-ultrafast-unguided",
     "nexus-auto-fireworks", "kimi-ultrafast-fan1",
-    "real-apps-standard", "real-apps-ultrafast", "real-apps-ultrafast-fan3", "real-apps-kimi",
+    "real-apps-standard", "real-apps-ultrafast", "real-apps-ultrafast-fan3",
+    "real-apps-vlm2stage", "real-apps-adaptive", "real-apps-kimi",
 )
+REAL_APP_LABELS = {
+    "R1": "R1 Calculator", "R2": "R2 TextEdit", "R3": "R3 Notes", "R4": "R4 Safari CRM",
+    "R5": "R5 Finder", "R6": "R6 Safari Vault", "R7": "R7 3-App Flow",
+    "R8": "R8 Terminal Guard", "R9": "R9 Voice→Calc", "R10": "R10 Settings AX",
+}
 STAGES = (
     ("t1_asr_ms", "ASR (t1)", "#6366f1"), ("t2_obs_ms", "Obs (t2)", "#0ea5e9"),
     ("t3_net_ms", "Net (t3)", "#14b8a6"), ("t4_ttft_ms", "TTFT (t4)", "#f59e0b"),
@@ -334,10 +340,103 @@ def render_pareto_svg(summaries: Sequence[ConfigSummary]) -> str:
     return _svg(w, h, title, sub, body)
 
 
+def render_real_apps_svg(records: Sequence[dict[str, Any]]) -> str:
+    """Render grouped per-app latency bars & pass/safety badges across Suite C (R1-R10)."""
+    tasks = [
+        r for r in _select_task_rows(records) if str(r.get("task_id") or "").startswith("R")
+    ]
+    title = "Skydive-Lite — Suite C Real Native macOS Apps (R1–R10)"
+    sub = "Per-app median t5_action_ms across configs + honest Pass/Safety/Error badges"
+    w, pl, pr, top = 1080, 178, 170, 86
+    pw = w - pl - pr
+    if not tasks:
+        return _svg(w, 240, title, sub, [_el("text", "No Suite C (R1–R10) records found", x=w / 2, y=145, text_anchor="middle", class_="lbl")])  # noqa: E501
+
+    rank_cfg = {name: i for i, name in enumerate(CONFIG_ORDER)}
+    configs = sorted(
+        {str(r.get("config") or "unknown") for r in tasks},
+        key=lambda c: (rank_cfg.get(c, len(CONFIG_ORDER)), c),
+    )
+    order_t = [f"R{i}" for i in range(1, 11)]
+    seen_t = {str(r.get("task_id")) for r in tasks}
+    tids = [t for t in order_t if t in seen_t] + sorted(seen_t - set(order_t))
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in tasks:
+        grouped[(str(r.get("task_id")), str(r.get("config") or "unknown"))].append(r)
+
+    def _eff(rec: dict[str, Any]) -> float | None:
+        t5 = None if rec.get("error") else _num(rec.get("t5_action_ms"))
+        if t5 is None or t5 < 0:
+            return None
+        t4 = _num(rec.get("t4_ttft_ms"))
+        return (t4 + t5) if (t4 is not None and t4 > t5) else t5
+
+    cell_med: dict[tuple[str, str], float | None] = {}
+    for k, rows in grouped.items():
+        vals = [v for r in rows if (v := _eff(r)) is not None]
+        cell_med[k] = percentile(vals, 50)
+    hi = max((v for v in cell_med.values() if v is not None), default=500.0)
+    x_max = _nice_max(hi * 1.15, 600.0)
+    bar_h = max(14, min(20, 44 // max(1, len(configs))))
+    grp_h = max(42, len(configs) * (bar_h + 4) + 14)
+    pb = top + len(tids) * grp_h
+    h = max(280, pb + 84)
+    body: list[str] = []
+
+    def sx(ms: float) -> float:
+        return round(pl + (min(ms, x_max) / x_max) * pw, 1)
+
+    for i in range(6):
+        val, x = x_max * i / 5, sx(x_max * i / 5)
+        body.extend([
+            _el("line", x1=x, y1=top, x2=x, y2=pb, stroke="#e2e8f0"),
+            _el("text", f"{val:.0f}ms", x=x, y=pb + 18, text_anchor="middle", class_="sm"),
+        ])
+    tx = sx(500.0)
+    body.extend([
+        _el("line", x1=tx, y1=top - 6, x2=tx, y2=pb + 4, stroke="#059669", stroke_width=1.8, stroke_dasharray="5,4"),  # noqa: E501
+        _el("text", "500ms Target", x=tx + 5, y=top - 9, class_="sm", fill="#059669", font_weight=700),  # noqa: E501
+    ])
+    for gi, tid in enumerate(tids):
+        gy = top + gi * grp_h
+        if gi % 2:
+            body.append(_el("rect", x=14, y=gy, width=w - 28, height=grp_h, fill="#f8fafc", rx=4))
+        lbl = REAL_APP_LABELS.get(tid, tid)
+        body.append(_el("text", lbl, x=pl - 12, y=gy + grp_h / 2 + 4, text_anchor="end", class_="lbl"))  # noqa: E501
+        for ci, cfg in enumerate(configs):
+            rows = grouped.get((tid, cfg), [])
+            by = gy + 7 + ci * (bar_h + 4)
+            col = PALETTE[ci % len(PALETTE)]
+            if not rows:
+                continue
+            med = cell_med.get((tid, cfg))
+            ok = sum(1 for r in rows if r.get("passed") is True and not r.get("error"))
+            safe = sum(1 for r in rows if r.get("safety_ok") is True)
+            tot = len(rows)
+            if med is not None:
+                bw = round(max(2.0, sx(med) - pl), 1)
+                body.append(_el("rect", x=pl, y=by, width=bw, height=bar_h, rx=3, fill=col, fill_opacity=0.9))  # noqa: E501
+                val_txt = f"{med:.0f}ms · {ok}/{tot} pass"
+            else:
+                body.append(_el("rect", x=pl, y=by, width=pw, height=bar_h, rx=3, fill="#fef2f2", stroke="#fca5a5"))  # noqa: E501
+                val_txt = f"ERR · {ok}/{tot} pass"
+            badge = f"{val_txt}" + ("" if safe == tot else f" · S!{tot - safe}")
+            cls = "err" if (ok == 0 or safe < tot) else "sm"
+            body.append(_el("text", badge, x=w - pr + 10, y=by + bar_h - 3, class_=cls))
+    ly = pb + 46
+    for ci, cfg in enumerate(configs):
+        lx = 24 + ci * min(210, (w - 48) // max(1, len(configs)))
+        body.extend([
+            _el("rect", x=lx, y=ly - 10, width=12, height=12, rx=2, fill=PALETTE[ci % len(PALETTE)]),  # noqa: E501
+            _el("text", cfg, x=lx + 16, y=ly, class_="sm"),
+        ])
+    return _svg(w, h, title, sub, body)
+
+
 def generate_charts(
     inputs: Path | str | Sequence[Path | str], out_dir: Path | str, *, suite: str = "all"
 ) -> dict[str, Path]:
-    """Generate both benchmark SVG charts from six-clock JSONL inputs."""
+    """Generate benchmark SVG charts from six-clock JSONL inputs."""
     recs = _select_task_rows(load_records(inputs))
     if suite == "a":
         recs = [r for r in recs if r.get("task_id") == "A"]
@@ -354,7 +453,13 @@ def generate_charts(
     wf, pr = out / "latency_waterfall.svg", out / "cost_success_pareto.svg"
     wf.write_text(render_latency_waterfall_svg(summaries), encoding="utf-8")
     pr.write_text(render_pareto_svg(summaries), encoding="utf-8")
-    return {"latency_waterfall": wf, "cost_success_pareto": pr}
+    result: dict[str, Path] = {"latency_waterfall": wf, "cost_success_pareto": pr}
+    has_suite_c = any(str(r.get("task_id") or "").startswith("R") for r in recs)
+    if suite == "c" or has_suite_c:
+        ra = out / "real_apps_comparison.svg"
+        ra.write_text(render_real_apps_svg(recs), encoding="utf-8")
+        result["real_apps_comparison"] = ra
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
