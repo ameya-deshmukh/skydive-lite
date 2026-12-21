@@ -106,6 +106,9 @@ def format_ansi_ticker(event: dict[str, Any], *, color: bool | None = None) -> s
         tags.append(_c("cyan", f"AX {raw_n}->{pruned_n}"))
     if event.get("route_reason"):
         tags.append(_c("blue", str(event["route_reason"])))
+    model_served = str(event.get("model_served") or "").rsplit("/", 1)[-1]
+    if model_served and kind == "action" and event.get("op") == "DONE":
+        tags.append(_c("amber" if "ultrafast" in model_served else "dim", model_served))
     cost = event.get("cost_usd")
     cost_str = f"${float(cost):.5f}" if isinstance(cost, (int, float)) else ""
     parts = [badge, action, _c("dim", clocks), *tags]

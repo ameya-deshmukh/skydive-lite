@@ -84,6 +84,7 @@ class TurnMetrics:
     wire_mode: str = "grammar"
     t3_net_ms: float | None = None
     t4_ttft_ms: float | None = None
+    decode_ms: float | None = None
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
@@ -93,6 +94,13 @@ class TurnMetrics:
     raw_text: str = ""
     vision_summary: str = ""
     vision_metrics: dict[str, Any] | None = None
+
+    def decode_tok_s(self) -> float | None:
+        # Require >= 20ms and >= 10 tokens so TCP-coalesced short bursts never
+        # report inflated client-socket drain rates as model tok/s.
+        if self.completion_tokens >= 10 and self.decode_ms is not None and self.decode_ms >= 20.0:
+            return round(self.completion_tokens / (self.decode_ms / 1000.0), 1)
+        return None
 
     def cost_usd(self) -> float:
         spec = spec_for_model(self.model_served or self.model_requested)
@@ -323,8 +331,12 @@ class PlannerStream:
         content = _delta_content(chunk)
         if not content:
             return []
+        now = time.perf_counter()
         if self.metrics.t4_ttft_ms is None:
-            self.metrics.t4_ttft_ms = (time.perf_counter() - self._t0) * 1000.0
+            self._first_tok_t = now
+            self.metrics.t4_ttft_ms = (now - self._t0) * 1000.0
+        first_t = getattr(self, "_first_tok_t", now)
+        self.metrics.decode_ms = (now - first_t) * 1000.0
         self.metrics.raw_text += content
         if self._parse_failed:
             return []

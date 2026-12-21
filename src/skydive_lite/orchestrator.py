@@ -836,6 +836,7 @@ class Orchestrator:
                                 "t4_ttft_ms": (None if sm.t4_ttft_ms is None
                                                else round(sm.t4_ttft_ms, 2)),
                                 "t5_action_ms": 0.0, "cost_usd": cost,
+                                "model_served": sm.model_served or sm.model_requested,
                                 "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
                                 "tier": decision.tier, "gen_id": epoch_gen_id,
                                 "dry_run": self.dry_run, **route_meta,
@@ -864,6 +865,7 @@ class Orchestrator:
                             "t4_ttft_ms": (None if sm.t4_ttft_ms is None
                                            else round(sm.t4_ttft_ms, 2)),
                             "t5_action_ms": rec["t5_action_ms"], "cost_usd": cost,
+                            "model_served": sm.model_served or sm.model_requested,
                             "fanout_k": fk, "fanout_mode": fm, "vision_used": vision_used,
                             "tier": decision.tier, "gen_id": epoch_gen_id,
                             "dry_run": self.dry_run, **route_meta,

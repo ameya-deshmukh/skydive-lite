@@ -1,4 +1,4 @@
-.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench real-bench-dry real-bench-live voice-dry report charts dashboard demo wheel clean
+.PHONY: help install build-bridge lint test test-linux doctor bench-dry bench-live real-bench real-bench-dry real-bench-live voice-dry report charts dashboard demo demo-race wheel clean
 
 MODEL ?= adaptive
 FANOUT ?= auto
@@ -58,16 +58,19 @@ charts: ## Regenerate benchmark SVG charts from $(RESULTS_DIR)
 dashboard: ## Regenerate interactive single-file benchmark dashboard at docs/index.html
 	uv run python -m bench.dashboard $(RESULTS_DIR) --out docs/index.html
 
+demo-race: ## Run live Fireworks Standard vs Ultra-Fast GBNF tok/s streaming race
+	@test -n "$$FIREWORKS_API_KEY" || (echo "Error: FIREWORKS_API_KEY is not set" >&2; exit 2)
+	uv run python scripts/demo_fireworks_race.py
+
 demo: ## Print copy-pasteable live hackathon demo commands (see docs/DEMO_SCRIPT.md)
-	@echo "=== Skydive-Lite Live Hackathon Demo (4-5 min) ==="
-	@echo "1. Doctor check:"
-	@echo "   uv run skydive-lite doctor"
-	@echo '2. Sub-60ms Local MLX System-1 (Suite A, $$0.00/task):'
-	@echo "   uv run --with mlx-lm skydive-lite bench --suite a --trials 5 --live --hud --pretty --system1 mlx --system1-adapter /tmp/s1_adapter"
-	@echo "3. Live Real-App Pipeline + Safety (Safari CRM + Vault BGRA Blackout + Terminal rm -rf + Voice):"
-	@echo "   uv run --with mlx-lm skydive-lite real-bench --live --tasks R4,R6,R8,R9,R10 --trials 1 --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter --hud --pretty"
-	@echo "4. Live Ad-Hoc Voice-to-Action (warm whisper-server + HUD):"
-	@echo "   uv run --with mlx-lm skydive-lite voice --live --hud --pretty --model adaptive --system1 mlx --system1-adapter /tmp/s1_adapter"
+	@echo "=== Skydive-Lite · Fireworks Ultra-Fast Hackathon Demo (4-5 min) ==="
+	@echo "1. Live Fireworks Ultra-Fast vs Standard Race (~1,500-2,200 tok/s vs ~450-500 tok/s):"
+	@echo "   uv run python scripts/demo_fireworks_race.py"
+	@echo "2. Fireworks Ultra-Fast K=3 Speculative Fan-Out on Real Native macOS Apps (20/20 Champion):"
+	@echo "   uv run skydive-lite real-bench --live --tasks R4,R6,R7,R8,R10 --trials 1 --model ultrafast --hud --pretty --out-dir /tmp/demo_take"
+	@echo "3. Hybrid Edge + Cloud: 52ms Local MLX System-1 + 100ms Local Voice -> Fireworks Ultra-Fast:"
+	@echo "   uv run --with mlx-lm skydive-lite bench --suite a --trials 5 --live --hud --pretty --system1 mlx --system1-adapter /tmp/s1_adapter --out-dir /tmp/demo_take"
+	@echo "   uv run --with mlx-lm skydive-lite real-bench --live --tasks R9 --trials 1 --model ultrafast --hud --pretty --out-dir /tmp/demo_take"
 	@echo "Full script & pacing: docs/DEMO_SCRIPT.md"
 
 wheel: ## Build distributable wheel (bundles native/macos_bridge.swift)
